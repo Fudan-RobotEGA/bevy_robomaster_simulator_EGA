@@ -88,6 +88,12 @@ struct TalosSnapshot {
 }
 
 impl SnapshotAsync for TalosSnapshot {
+    fn ready(&self) -> bool {
+        self.ctx
+            .lock()
+            .is_ok_and(|publisher| publisher.can_publish_synchronized_image(self.frame_seq))
+    }
+
     fn captured(&mut self, frame: CapturedFrame<'_>) {
         if frame.kind != CapturedFrameKind::Rgb8 {
             return;

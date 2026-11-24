@@ -79,13 +79,19 @@ impl Default for DebugConfig {
 }
 
 #[derive(Deserialize, Reflect, Clone)]
+#[serde(default)]
 pub struct PreviewConfig {
     pub enabled: bool,
+    /// Maximum refresh rate for the on-screen preview; zero leaves it uncapped.
+    pub max_fps: f32,
 }
 
 impl Default for PreviewConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            max_fps: 0.0,
+        }
     }
 }
 

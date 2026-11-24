@@ -2,6 +2,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::core_pipeline::schedule::camera_driver;
 use bevy::ecs::world::DeferredWorld;
 use bevy::render::texture::GpuImage;
+use bevy::render::diagnostic::RecordDiagnostics as _;
 use bevy::tasks::AsyncComputeTaskPool;
 use bevy::{
     image::TextureFormatPixelInfo,
@@ -18,7 +19,100 @@ use bevy::{
     },
 };
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_READBACK_BUFFERS: usize = 4;
+static CAPTURE_METRICS_ENABLED: OnceLock<bool> = OnceLock::new();
+
+#[derive(Default)]
+struct StageSamples {
+    count: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+impl StageSamples {
+    fn record(&self, elapsed_ns: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.max_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> (u64, u64, u64) {
+        let count = self.count.swap(0, Ordering::Relaxed);
+        let total_ns = self.total_ns.swap(0, Ordering::Relaxed);
+        let max_ns = self.max_ns.swap(0, Ordering::Relaxed);
+        (count, total_ns, max_ns)
+    }
+}
+
+#[derive(Default)]
+struct CapturePipelineMetrics {
+    copy_record: StageSamples,
+    queue_wait: StageSamples,
+    map_wait: StageSamples,
+    rgb_pack: StageSamples,
+    snapshot_prepare: StageSamples,
+    snapshot_dispatch: StageSamples,
+    pool_drops: AtomicU64,
+    consumer_skips: AtomicU64,
+    last_report_ns: AtomicU64,
+}
+
+impl CapturePipelineMetrics {
+    fn enabled() -> bool {
+        *CAPTURE_METRICS_ENABLED.get_or_init(|| {
+            std::env::var("DAEDALUS_CAPTURE_METRICS").is_ok_and(|value| value == "1")
+        })
+    }
+
+    fn report(&self) {
+        if !Self::enabled() {
+            return;
+        }
+
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        let last_ns = self.last_report_ns.load(Ordering::Relaxed);
+        if now_ns.saturating_sub(last_ns) < 1_000_000_000
+            || self
+                .last_report_ns
+                .compare_exchange(last_ns, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+
+        let format = |samples: &StageSamples| {
+            let (count, total_ns, max_ns) = samples.take();
+            let average_us = if count == 0 {
+                0
+            } else {
+                total_ns / count / 1_000
+            };
+            format!("{count}/{average_us}/{max_us}", max_us = max_ns / 1_000)
+        };
+        info!(
+            target: "capture_performance",
+            copy_record_count_avg_max_us = %format(&self.copy_record),
+            queue_wait_count_avg_max_us = %format(&self.queue_wait),
+            map_wait_count_avg_max_us = %format(&self.map_wait),
+            rgb_pack_count_avg_max_us = %format(&self.rgb_pack),
+            snapshot_prepare_count_avg_max_us = %format(&self.snapshot_prepare),
+            snapshot_dispatch_count_avg_max_us = %format(&self.snapshot_dispatch),
+            pool_drops = self.pool_drops.swap(0, Ordering::Relaxed),
+            consumer_skips = self.consumer_skips.swap(0, Ordering::Relaxed),
+            "Capture pipeline stages"
+        );
+    }
+}
+
+#[derive(Resource, Clone)]
+struct CapturePipelineMetricsHandle(Arc<CapturePipelineMetrics>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CaptureFrameId(u64);
@@ -358,11 +452,13 @@ struct ImageCopyDriverInstalled(bool);
 struct ImageCopier {
     config: CaptureConfig,
     src_image: Handle<Image>,
-    queue: Mutex<VecDeque<(Buffer, Vec<DynSnapshotSync>, u32, u32, TextureFormat)>>,
+    queue: Mutex<VecDeque<(Buffer, Vec<DynSnapshotSync>, u32, u32, TextureFormat, Instant)>>,
     free_buffers: Arc<Mutex<Vec<Buffer>>>,
+    allocated_buffers: AtomicUsize,
     /// Pool of frame-sized output buffers, so the per-frame conversion allocates nothing.
     free_frames: Arc<Mutex<Vec<Vec<u8>>>>,
     snapshots: Arc<Vec<ToSyncSnapshot>>,
+    metrics: Arc<CapturePipelineMetrics>,
 }
 
 impl ImageCopier {
@@ -370,28 +466,49 @@ impl ImageCopier {
         config: CaptureConfig,
         src_image: Handle<Image>,
         snapshots: Arc<Vec<ToSyncSnapshot>>,
+        metrics: Arc<CapturePipelineMetrics>,
     ) -> ImageCopier {
         ImageCopier {
             config,
             src_image,
             queue: Mutex::new(VecDeque::new()),
             free_buffers: Arc::new(Mutex::new(Vec::new())),
+            allocated_buffers: AtomicUsize::new(0),
             free_frames: Arc::new(Mutex::new(Vec::new())),
             snapshots,
+            metrics,
         }
     }
 
-    fn acquire_buffer(&self, render_device: &RenderDevice, size: u64) -> Buffer {
+    fn acquire_buffer(
+        &self,
+        render_device: &RenderDevice,
+        size: u64,
+        required: bool,
+    ) -> Option<Buffer> {
         if let Some(buf) = self.free_buffers.lock().unwrap().pop() {
-            return buf;
+            return Some(buf);
         }
-        render_device.create_buffer(&BufferDescriptor {
+
+        let limit = if required {
+            usize::MAX
+        } else {
+            MAX_READBACK_BUFFERS
+        };
+        self.allocated_buffers
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |allocated| {
+                (allocated < limit).then_some(allocated + 1)
+            })
+            .ok()?;
+
+        Some(render_device.create_buffer(&BufferDescriptor {
             label: None,
             size,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        })
+        }))
     }
+
 }
 
 /// Byte order of a 4-byte color texel as it sits in the readback buffer.
@@ -475,21 +592,45 @@ impl FrameLayout {
                     let len = row.len().min(out_row.len());
                     out_row[..len].copy_from_slice(&row[..len]);
                 }
-                FrameEncoding::Rgb8 {
-                    source: ColorOrder::Rgba,
-                } => {
-                    for (texel, pixel) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
-                        pixel.copy_from_slice(&texel[..3]);
-                    }
-                }
-                FrameEncoding::Rgb8 {
-                    source: ColorOrder::Bgra,
-                } => {
-                    for (texel, pixel) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
-                        pixel.copy_from_slice(&[texel[2], texel[1], texel[0]]);
-                    }
-                }
+                FrameEncoding::Rgb8 { source } => pack_rgb8_row(row, out_row, source),
             }
+        }
+    }
+}
+
+fn pack_rgb8_row(row: &[u8], out_row: &mut [u8], source: ColorOrder) {
+    #[cfg(target_arch = "aarch64")]
+    let vectorized_pixels = {
+        use std::arch::aarch64::{uint8x16x3_t, vld4q_u8, vst3q_u8};
+
+        let pixel_count = row.len() / 4;
+        let vectorized_pixels = pixel_count / 16 * 16;
+        for (source_block, output_block) in row[..vectorized_pixels * 4]
+            .chunks_exact(64)
+            .zip(out_row[..vectorized_pixels * 3].chunks_exact_mut(48))
+        {
+            unsafe {
+                let channels = vld4q_u8(source_block.as_ptr());
+                let (red, green, blue) = match source {
+                    ColorOrder::Rgba => (channels.0, channels.1, channels.2),
+                    ColorOrder::Bgra => (channels.2, channels.1, channels.0),
+                };
+                vst3q_u8(output_block.as_mut_ptr(), uint8x16x3_t(red, green, blue));
+            }
+        }
+        vectorized_pixels
+    };
+
+    #[cfg(not(target_arch = "aarch64"))]
+    let vectorized_pixels = 0;
+
+    for (texel, pixel) in row[vectorized_pixels * 4..]
+        .chunks_exact(4)
+        .zip(out_row[vectorized_pixels * 3..].chunks_exact_mut(3))
+    {
+        match source {
+            ColorOrder::Rgba => pixel.copy_from_slice(&texel[..3]),
+            ColorOrder::Bgra => pixel.copy_from_slice(&[texel[2], texel[1], texel[0]]),
         }
     }
 }
@@ -533,6 +674,10 @@ pub trait SnapshotSync: Send {
 }
 
 pub trait SnapshotAsync: Send {
+    fn ready(&self) -> bool {
+        true
+    }
+
     fn captured(&mut self, frame: CapturedFrame<'_>);
 }
 
@@ -575,15 +720,6 @@ fn image_copy_driver(world: &World, mut render_context: RenderContext) {
                     );
                 }
             }
-            if snapshots
-                .iter()
-                .any(|snapshot| snapshot.frame_id() == Some(id))
-            {
-                submission
-                    .unwrap()
-                    .claim(id, copier.config.frame_kind)
-                    .unwrap_or_else(|error| panic!("capture channel submission failed: {error:?}"));
-            }
         }
         if snapshots.is_empty() {
             continue;
@@ -597,8 +733,31 @@ fn image_copy_driver(world: &World, mut render_context: RenderContext) {
             (size.width as usize / block_dimensions.0 as usize) * block_size as usize,
         );
         let buffer_size = padded_bytes_per_row as u64 * size.height as u64;
-        let buffer = copier.acquire_buffer(render_context.render_device(), buffer_size);
+        let Some(buffer) = copier.acquire_buffer(
+            render_context.render_device(),
+            buffer_size,
+            active_frame_id.is_some(),
+        ) else {
+            copier.metrics.pool_drops.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
 
+        if let Some(id) = active_frame_id
+            && snapshots.iter().any(|snapshot| snapshot.frame_id() == Some(id))
+        {
+            submission
+                .unwrap()
+                .claim(id, copier.config.frame_kind)
+                .unwrap_or_else(|error| panic!("capture channel submission failed: {error:?}"));
+        }
+
+        let diagnostics = render_context.diagnostic_recorder();
+        let diagnostics = diagnostics.as_deref();
+        let copy_gpu_span = diagnostics.time_span(
+            render_context.command_encoder(),
+            "capture_texture_copy",
+        );
+        let copy_started = Instant::now();
         render_context.command_encoder().copy_texture_to_buffer(
             TexelCopyTextureInfo {
                 texture: &src_image.texture,
@@ -620,9 +779,21 @@ fn image_copy_driver(world: &World, mut render_context: RenderContext) {
             },
             size,
         );
+        copy_gpu_span.end(render_context.command_encoder());
+        copier
+            .metrics
+            .copy_record
+            .record(copy_started.elapsed().as_nanos() as u64);
 
         let mut queue = copier.queue.lock().unwrap();
-        queue.push_back((buffer, snapshots, size.width, size.height, format));
+        queue.push_back((
+            buffer,
+            snapshots,
+            size.width,
+            size.height,
+            format,
+            Instant::now(),
+        ));
     }
 
     if let Some(id) = active_frame_id {
@@ -648,16 +819,18 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
             let mut guard = copier.queue.lock().unwrap();
             guard
                 .pop_front()
-                .map(|(buffer, snapshots, width, height, texture_format)| {
+                .map(|(buffer, snapshots, width, height, texture_format, queued_at)| {
                     (
                         buffer,
                         snapshots,
                         width,
                         height,
                         texture_format,
+                        queued_at,
                         copier.free_buffers.clone(),
                         copier.free_frames.clone(),
                         copier.config.clone(),
+                        copier.metrics.clone(),
                     )
                 })
         };
@@ -668,22 +841,29 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
             width,
             height,
             texture_format,
+            queued_at,
             free_buffers,
             free_frames,
             config,
+            metrics,
         )) = next
         else {
             continue;
         };
+        metrics
+            .queue_wait
+            .record(queued_at.elapsed().as_nanos() as u64);
 
         // The callback only signals completion; the conversion happens on the async pool, reading
         // the mapped range in place. That keeps the heavy work off the polling thread without the
         // full-frame copy an intermediate `Vec` would cost.
+        let map_started = Instant::now();
         let (s, r) = futures::channel::oneshot::channel();
         buffer.slice(..).map_async(MapMode::Read, move |result| {
             let _ = s.send(result);
         });
 
+        let snapshot_prepare_started = Instant::now();
         let snapshots: Vec<(Option<CaptureFrameId>, Box<dyn SnapshotAsync>)> = snapshots
             .into_iter()
             .map(|snapshot| {
@@ -691,6 +871,9 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                 (frame_id, snapshot.captured(&mut world, &config))
             })
             .collect();
+        metrics
+            .snapshot_prepare
+            .record(snapshot_prepare_started.elapsed().as_nanos() as u64);
         let frame_kind = config.frame_kind;
 
         AsyncComputeTaskPool::get()
@@ -698,11 +881,29 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                 r.await
                     .expect("capture buffer map channel dropped")
                     .expect("Failed to map buffer");
+                metrics
+                    .map_wait
+                    .record(map_started.elapsed().as_nanos() as u64);
+
+                let mut snapshots = snapshots;
+                let snapshot_count = snapshots.len();
+                snapshots.retain(|(_, snapshot)| snapshot.ready());
+                metrics.consumer_skips.fetch_add(
+                    (snapshot_count - snapshots.len()) as u64,
+                    Ordering::Relaxed,
+                );
+                if snapshots.is_empty() {
+                    buffer.unmap();
+                    free_buffers.lock().unwrap().push(buffer);
+                    metrics.report();
+                    return;
+                }
 
                 let layout = FrameLayout::new(frame_kind, texture_format, width, height)
                     .expect("Unsupported capture texture format");
                 let mut frame_bytes = acquire_frame_buffer(&free_frames, layout.output_len());
 
+                let rgb_pack_started = Instant::now();
                 {
                     let mapped = buffer
                         .slice(..)
@@ -710,9 +911,12 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                         .expect("capture buffer is mapped and exclusively owned by this task");
                     layout.write(&mapped, &mut frame_bytes);
                 }
+                metrics
+                    .rgb_pack
+                    .record(rgb_pack_started.elapsed().as_nanos() as u64);
                 buffer.unmap();
-                free_buffers.lock().unwrap().push(buffer);
 
+                let snapshot_dispatch_started = Instant::now();
                 for (frame_id, mut snapshot) in snapshots {
                     snapshot.captured(CapturedFrame {
                         frame_id,
@@ -722,8 +926,13 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
                         data: frame_bytes.as_slice(),
                     });
                 }
+                metrics
+                    .snapshot_dispatch
+                    .record(snapshot_dispatch_started.elapsed().as_nanos() as u64);
 
                 free_frames.lock().unwrap().push(frame_bytes);
+                free_buffers.lock().unwrap().push(buffer);
+                metrics.report();
             })
             .detach();
     }
@@ -800,6 +1009,17 @@ impl Plugin for CameraCapturePlugin {
         }
 
         let render_app = app.sub_app_mut(RenderApp);
+        let metrics = render_app
+            .world()
+            .get_resource::<CapturePipelineMetricsHandle>()
+            .map(|handle| handle.0.clone())
+            .unwrap_or_else(|| {
+                let metrics = Arc::new(CapturePipelineMetrics::default());
+                render_app
+                    .world_mut()
+                    .insert_resource(CapturePipelineMetricsHandle(metrics.clone()));
+                metrics
+            });
         render_app.world_mut().init_resource::<ImageCopiers>();
         render_app
             .world_mut()
@@ -814,6 +1034,7 @@ impl Plugin for CameraCapturePlugin {
                 self.config.clone(),
                 self.handle.clone(),
                 self.snapshots.clone(),
+                metrics,
             ));
         }
 
@@ -868,6 +1089,29 @@ mod tests {
         assert!(
             FrameLayout::new(CapturedFrameKind::Rgb8, TextureFormat::Rgba16Float, 4, 4).is_none()
         );
+    }
+
+    #[test]
+    fn rgb8_packer_handles_neon_blocks_and_scalar_tail() {
+        for source in [ColorOrder::Rgba, ColorOrder::Bgra] {
+            let mut input = Vec::new();
+            let mut expected = Vec::new();
+            for index in 0..19u8 {
+                let red = index.wrapping_mul(3);
+                let green = index.wrapping_mul(5);
+                let blue = index.wrapping_mul(7);
+                let pixel = match source {
+                    ColorOrder::Rgba => [red, green, blue, 255],
+                    ColorOrder::Bgra => [blue, green, red, 255],
+                };
+                input.extend_from_slice(&pixel);
+                expected.extend_from_slice(&[red, green, blue]);
+            }
+
+            let mut output = vec![0; expected.len()];
+            pack_rgb8_row(&input, &mut output, source);
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]

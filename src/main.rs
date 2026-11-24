@@ -19,6 +19,7 @@ mod talos;
 use avian3d::prelude::*;
 use bevy::diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin};
 use bevy::prelude::*;
+use bevy::render::diagnostic::RenderDiagnosticsPlugin;
 use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings, WgpuSettingsPriority};
 use bevy::render::{RenderPlugin, RenderSystems};
 use bevy::window::PresentMode;
@@ -233,6 +234,16 @@ fn main() {
         )
         .add_systems(PostUpdate, uav_launch.after(TransformSystems::Propagate))
         .add_systems(FixedUpdate, projectile_aerodynamics);
+
+    app.add_systems(Update, capture::limit_preview_frame_rate);
+
+    if std::env::var_os("DAEDALUS_RENDER_DIAGNOSTICS").is_some_and(|value| value == "1") {
+        app.add_plugins(RenderDiagnosticsPlugin);
+        if !config.debug.diagnostics {
+            app.add_plugins(LogDiagnosticsPlugin::default());
+        }
+        info!("GPU render diagnostics enabled");
+    }
 
     if config.debug.diagnostics {
         app.add_plugins((

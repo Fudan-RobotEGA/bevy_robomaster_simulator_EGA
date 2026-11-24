@@ -3,7 +3,6 @@ pub mod driver;
 pub mod view_copy;
 
 use bevy::camera::RenderTarget;
-use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::prelude::*;
 use bevy::render::view::Tonemapping;
 
@@ -61,9 +60,11 @@ pub fn setup_capture_camera(world: &mut World) {
             ..default()
         }),
         Msaa::Off,
-        DepthPrepass,
         CaptureCamera,
     ));
+    if cfg!(target_os = "macos") && metalfx.is_some() {
+        capture_camera.insert(bevy::core_pipeline::prepass::DepthPrepass);
+    }
     if let Some(metalfx) = metalfx {
         capture_camera.insert(metalfx);
     }
@@ -74,6 +75,63 @@ pub struct PreviewCamera;
 
 #[derive(Component)]
 pub struct PreviewImageNode;
+
+#[derive(Default)]
+pub(crate) struct PreviewFrameLimiter {
+    next_frame_at: f64,
+    next_report_at: f64,
+    report_started_at: Option<f64>,
+    requested_frames: u64,
+}
+
+pub(crate) fn limit_preview_frame_rate(
+    time: Res<Time>,
+    config: Res<SimulationConfig>,
+    mut cameras: Query<&mut Camera, With<PreviewCamera>>,
+    mut limiter: Local<PreviewFrameLimiter>,
+) {
+    let Ok(mut camera) = cameras.single_mut() else {
+        return;
+    };
+
+    let max_fps = config.preview.max_fps;
+    let is_limited = max_fps.is_finite() && max_fps > 0.0;
+    let now = time.elapsed_secs_f64();
+    if is_limited {
+        let interval = 1.0f64 / max_fps.max(1.0) as f64;
+        if now >= limiter.next_frame_at {
+            camera.is_active = true;
+            let missed_intervals = ((now - limiter.next_frame_at) / interval).floor() + 1.0;
+            limiter.next_frame_at += missed_intervals * interval;
+        } else {
+            camera.is_active = false;
+        }
+    } else {
+        camera.is_active = true;
+        limiter.next_frame_at = 0.0;
+    }
+
+    if camera.is_active {
+        limiter.requested_frames += 1;
+    }
+    if std::env::var_os("DAEDALUS_PREVIEW_METRICS").is_some_and(|value| value == "1")
+        && now >= limiter.next_report_at
+    {
+        if let Some(report_started_at) = limiter.report_started_at {
+            let elapsed = (now - report_started_at).max(f64::EPSILON);
+            info!(
+                target: "preview_performance",
+                requested_fps = limiter.requested_frames as f64 / elapsed,
+                target_fps = if is_limited { max_fps } else { 0.0 },
+                mode = if is_limited { "limited" } else { "uncapped" },
+                "Preview refresh requests"
+            );
+        }
+        limiter.requested_frames = 0;
+        limiter.report_started_at = Some(now);
+        limiter.next_report_at = now + 1.0;
+    }
+}
 
 pub fn setup_preview_window(world: &mut World) {
     let preview_enabled = world

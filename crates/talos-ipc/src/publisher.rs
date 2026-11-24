@@ -107,17 +107,20 @@ impl ShmPublisher {
     {
         // Never publish an older async readback, and never overwrite one half of an image/pose
         // bundle while the consumer is between the two triple buffers.
-        if self
-            .last_synchronized_frame_seq
-            .is_some_and(|last_seq| seq <= last_seq)
-            || !self.synchronized_frame_consumed()
-        {
+        if !self.can_publish_synchronized_image(seq) {
             return false;
         }
 
         self.publish_image_with(data, seq, timestamp_ns, before_commit);
         self.last_synchronized_frame_seq = Some(seq);
         true
+    }
+
+    pub fn can_publish_synchronized_image(&self, seq: u64) -> bool {
+        !self
+            .last_synchronized_frame_seq
+            .is_some_and(|last_seq| seq <= last_seq)
+            && self.synchronized_frame_consumed()
     }
 
     fn synchronized_frame_consumed(&self) -> bool {

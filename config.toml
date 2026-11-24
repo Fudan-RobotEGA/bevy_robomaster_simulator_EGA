@@ -15,10 +15,12 @@ diagnostics = true
 [preview]
 # On-screen preview camera. Disable to avoid rendering the scene twice (preview + capture).
 enabled = true
+# Limit only the on-screen preview camera; off-screen capture remains uncapped. Zero disables the limit.
+max_fps = 0.0
 
 [render]
 # Expensive on large scenes; disable for higher FPS.
-shadows = true
+shadows = false
 # Main on-screen camera anti-aliasing.
 main_camera_fxaa = true
 # Enables Apple's MetalFX temporal scaler for color 3D cameras on macOS.
