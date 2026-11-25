@@ -94,6 +94,20 @@ pub fn screenshot_on_f2(mut commands: Commands, mut counter: Local<u32>) {
         .observe(save_to_disk(path));
 }
 
+pub fn auto_screenshot_at_frame(
+    mut commands: Commands,
+    mut ran: Local<bool>,
+    frame_count: Res<bevy::diagnostic::FrameCount>,
+) {
+    if !*ran && frame_count.0 >= 60 && std::env::var_os("AUTO_SCREENSHOT").is_some() {
+        *ran = true;
+        info!("Taking automated verification screenshot at frame {}", frame_count.0);
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk("screenshot_verify.png"));
+    }
+}
+
 pub fn screenshot_saving(
     mut commands: Commands,
     screenshot_saving: Query<Entity, With<Capturing>>,

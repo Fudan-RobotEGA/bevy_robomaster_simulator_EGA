@@ -34,11 +34,18 @@ impl From<io::Error> for ShmError {
 
 /// 获取共享内存文件路径
 fn shm_path(name: &str) -> PathBuf {
-    // 使用 /tmp 目录，移除开头的 '/'
+    // 移除开头的 '/'
     let clean_name = name.trim_start_matches('/');
     let directory = std::env::var_os("TALOS_SHM_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                std::env::temp_dir().join("talos_shm")
+            } else {
+                PathBuf::from("/tmp")
+            }
+        });
+    let _ = std::fs::create_dir_all(&directory);
     directory.join(clean_name)
 }
 

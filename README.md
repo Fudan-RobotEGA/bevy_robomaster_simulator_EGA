@@ -109,9 +109,91 @@ Bevy 与 EGAIM 在同一台 Linux 机器上运行时，可使用 Talos 传输 14
 
 启动 Bevy 前设置 `DAEDALUS_TALOS_LOCAL=1`，由 Talos 独占彩色采集。创建用户可写的共享内存目录，例如 `/dev/shm/bevy-talos-$UID`，将 Bevy 的 `TALOS_SHM_DIR` 和 2027_EGAIM `simulator` 分支的 `ega_aim_simulation --talos-dir` 指向同一个目录。先启动 Bevy，再启动 EGAIM。两边使用相同的 `ROS_DOMAIN_ID`、`ROS_LOCALHOST_ONLY=1` 和 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`。保留预览窗口时，可在机器人视角按 F5 启用控制。
 
+### 快速启动与命令行测试
+
+#### 1. 一键启动（Windows）
+
+仓库根目录提供了开箱即用的启动脚本（自动配置 `BEVY_ASSET_ROOT` 与运行库环境）：
+
+* **图形界面直接启动**：双击 `启动模拟器.bat` 或运行 `start_simulator.bat`（PowerShell 可用 `.\start_simulator.ps1`）。
+* **重新编译后启动**：
+  ```bat
+  start_simulator.bat --build
+  ```
+  或 PowerShell：
+  ```powershell
+  .\start_simulator.ps1 -Build
+  ```
+
+#### 2. 命令行固定测试参数
+
+启动器（`start_simulator.bat` / `start_simulator.ps1`）及可执行文件 `target\windows\daedalus.exe` 均支持直接在命令行后追加参数，开局即自动进入指定测试场景（传入 `-h` 或 `--help` 可随时查看完整帮助与示例）：
+
+```bat
+REM 查看完整命令行参数说明与示例
+start_simulator.bat -h
+
+REM 一键启动 5 米匀速小陀螺（平坦测试场）
+start_simulator.bat --preset 5m-spin
+
+REM 一键启动 5 米直线往返
+start_simulator.bat --preset 5m-patrol
+
+REM 一键启动 5 米往返 + 匀速小陀螺，并将转速覆盖为 8 rad/s 顺时针
+start_simulator.bat --preset 5m-patrol-spin -w 8 --cw
+
+REM 完全自定义：7 米距离、4 米跨度往返(2 m/s)、三角函数变速旋转、自动开启 10 秒评测
+start_simulator.bat -m flat -d 7 -t patrol --patrol-span 4 --patrol-speed 2 -r harmonic -w 6 --harmonic-amp 3 --benchmark 10
+```
+
+**常用选项速查：**
+
+| 参数 | 说明 | 可选值 / 示例 |
+|---|---|---|
+| `-p, --preset <PRESET>` | 快捷测试预设（可被后续单参数覆盖） | `5m-spin` / `5m-patrol` / `5m-patrol-spin` / `5m-swing` / `5m-composite` / `5m-static` |
+| `-m, --map <MAP>` | 地图选择（普通启动默认 `match`；传测试参数时默认 `flat`） | `match`（比赛地图）/ `flat`（平坦标定靶场） |
+| `-d, --distance <米>` | 目标与发射车的初始距离（`> 0`） | 例如 `-d 5`、`-d 7.5` |
+| `-t, --translation <模式>` | 目标平移模式 | `static`（静止）/ `patrol`（直线往返） |
+| `--patrol-span <米>` | 往返平移总跨度（单传此项自动启用 `patrol`） | 例如 `--patrol-span 5` |
+| `--patrol-speed <m/s>` | 往返平移速度（默认 `1.5`） | 例如 `--patrol-speed 2.0` |
+| `-r, --rotation <类型>` | 底盘旋转类型 | `off` / `constant`（匀速）/ `wobble`（左右反复晃）/ `harmonic`（三角变速） |
+| `-w, --rot-speed <rad/s>` | 旋转角速度（用于 `constant` 或 `harmonic` 基准转速，默认 `6.0`） | 例如 `-w 8` |
+| `--cw` | 顺时针方向旋转（不传默认逆时针 CCW） | 开关参数 |
+| `--harmonic-amp <rad/s>` | 三角变速幅值（默认 `3.0`） | 例如 `--harmonic-amp 3` |
+| `--harmonic-period <秒>` | 三角变速周期（默认 `2.0`） | 例如 `--harmonic-period 2.5` |
+| `--harmonic-reverse <秒>` | 三角变速周期性正反转切换间隔 | 例如 `--harmonic-reverse 3` |
+| `--wobble-angle <度>` | 左右反复晃最大摆角（默认 `30`°） | 例如 `--wobble-angle 35` |
+| `--wobble-period <秒>` | 左右反复晃周期（默认 `1.2`s） | 例如 `--wobble-period 2.0` |
+| `--hide-ui` | 启动时默认收起右侧测试抽屉面板 | 按 `~` 或 `F1` 可随时重新打开 |
+| `--benchmark <秒>` | 场景加载完成后自动开启定时命中率评测 | 例如 `--benchmark 10` |
+
+---
+
+### 右侧自瞄测试控制台（UI 操作）
+
+模拟器内置右侧抽屉式 **Auto-Aim Test Console**，所有修改**即时生效**，按 **`~`**（反引号）或 **`F1`** 键可随时展开或收起：
+
+1. **地图选择（Map Selection）**
+   * **Flat Arena**：全平坦无障碍标定靶场，地面绘有 3m / 5m / 7m / 10m 距离标定线与中心线；切换地图时会自动禁用另一张地图的物理碰撞体并贴合地面高度。
+   * **Match Arena**：标准比赛赛场地图。
+2. **目标距离（Target Distance）**
+   * 一键切换 `3m` / `5m (Ref)` / `7m` / `10m`，并在右侧实时显示 `[Cur: x.xm]`。
+3. **一键测试任务（Quick Test Tasks）**
+   * `> 5m Continuous Spin`：平坦场 5m 匀速小陀螺。
+   * `> 5m Sinusoidal Swing`：平坦场 5m 左右反复晃动（正弦摆动，非整圈持续旋转）。
+   * `> 5m Linear Patrol`：平坦场 5m 直线往返运动。
+   * `> 5m Combined Maneuver`：平坦场 5m 复合机动（往返平移 + 左右反复晃）。
+   * `Reset to 5m Stationary`：红键一键复位目标至 5m 静止并回正底盘角度。
+4. **运动与转速细调（Kinematics & Speed Control）**
+   * **旋转模式**：`Rot: OFF`（静止）、`Constant`（匀速）、`Swing`（左右反复晃，中心自动对准发射车）、`Harmonic`（三角函数变速）。
+   * **平移模式**：`Move: Static`（原地）、`Patrol Line`（X 轴往返巡逻）。
+   * **速度与方向**：`- Dec` / `+ Inc`（以 1 rad/s 步进调节，范围 `0.5 ~ 20.0 rad/s`）、`CW/CCW` 实时反转旋转方向。
+5. **自动化命中精度评测（Hit Accuracy Benchmark）**
+   * 点击 `> 10s Test` 或 `> 30s Stress` 开启倒计时评测，实时统计本轮评测与全局累计的**命中数 / 发射数 / 命中率**；点击 `Reset` 清零计数。
+
 ### 固定场景预设
 
-点击画面右上角的 **Start patrol**，让蓝方步兵沿场地 X 轴左右往返。轨道以点击时的位置为中心，默认总行程 5 米（左右各 2.5 米），速度 1 米/秒。点击 **Stop patrol** 停止。可在 `config.toml` 的 `[patrol]` 下设置 `span_m` 与 `speed_mps`，下次启动往返时生效。
+画面左上角的 **Start patrol** 按钮也可单独控制蓝方步兵沿场地 X 轴左右往返（以当前位置为中心，默认总行程 5 米，速度 1 米/秒，可在 `config.toml` 的 `[patrol]` 下配置 `span_m` 与 `speed_mps`），点击 **Stop patrol** 停止。使用右侧测试控制台修改平移模式或重置时会自动接管控制。
 
 ### Talos 共享内存接口
 
@@ -172,6 +254,7 @@ Bevy 与 EGAIM 在同一台 Linux 机器上运行时，可使用 Talos 传输 14
 
 ### 实用功能
 
+* **~ / F1**：展开 / 收起右侧自瞄测试控制台面板
 * **F2**：截图
 * **F4**：调试信息开关
 * **F5**：自瞄订阅开关

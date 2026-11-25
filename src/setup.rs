@@ -2,7 +2,7 @@ use avian3d::prelude::*;
 use bevy::anti_alias::fxaa::Fxaa;
 use bevy::prelude::*;
 use bevy::render::view::Tonemapping;
-use bevy_inspector_egui::bevy_egui::{EguiGlobalSettings, PrimaryEguiContext};
+use bevy_inspector_egui::bevy_egui::EguiGlobalSettings;
 
 use crate::components::{
     ActiveSlapper, Controlled, DartLaunch, GameLayer, Infantry, InfantryChassis, InfantryGimbal,
@@ -73,11 +73,22 @@ pub fn setup(
     } else if config.render.main_camera_fxaa {
         main_camera.insert(Fxaa::default());
     }
-    if config.debug.egui {
-        main_camera.insert(PrimaryEguiContext);
-    }
     #[cfg(any(feature = "ros2", feature = "talos"))]
     main_camera.insert(crate::capture::CaptureSource);
+}
+
+pub fn ensure_active_camera_fallback(
+    mut main_camera_query: Query<&mut Camera, With<MainCamera>>,
+    preview_camera_query: Query<Entity, With<crate::capture::PreviewCamera>>,
+) {
+    if preview_camera_query.is_empty() {
+        for mut cam in &mut main_camera_query {
+            if !cam.is_active {
+                info!("Preview camera not found; activating main 3D camera as active viewport");
+                cam.is_active = true;
+            }
+        }
+    }
 }
 
 /// Tags the two outposts inside `OUTPOST.glb`.
@@ -158,6 +169,7 @@ pub fn setup_vehicle(
 
     commands.entity(root).insert((
         RigidBody::Dynamic,
+        LockedAxes::ROTATION_LOCKED,
         VehicleDynamic::new(
             sim_config.vehicle.max_speed,
             sim_config.vehicle.linear_acceleration,

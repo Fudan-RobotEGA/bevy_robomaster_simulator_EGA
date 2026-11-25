@@ -1,0 +1,485 @@
+use clap::{Parser, ValueEnum};
+
+use crate::testing::benchmark::BenchmarkState;
+use crate::testing::kinematics::{
+    MapSelection, RotationMode, TargetKinematicsConfig, TranslationMode,
+};
+use crate::testing::ui::TestingUiState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TestPreset {
+    /// 平坦靶场 + 5m 静止 + 匀速小陀螺 (6.0 rad/s)
+    #[value(name = "5m-spin")]
+    Spin5m,
+    /// 平坦靶场 + 5m 往返直线运动 (跨度 5m, 1.5 m/s)
+    #[value(name = "5m-patrol")]
+    Patrol5m,
+    /// 平坦靶场 + 5m 往返直线运动 + 匀速小陀螺 (6.0 rad/s)
+    #[value(name = "5m-patrol-spin")]
+    PatrolSpin5m,
+    /// 平坦靶场 + 5m 静止 + 左右反复晃动 (±35°, 2.0s)
+    #[value(name = "5m-swing")]
+    Swing5m,
+    /// 平坦靶场 + 5m 往返直线运动 + 左右反复晃动 (±30°, 2.0s)
+    #[value(name = "5m-composite")]
+    Composite5m,
+    /// 平坦靶场 + 5m 完全静止靶
+    #[value(name = "5m-static")]
+    Static5m,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliMap {
+    /// 标准比赛地图
+    Match,
+    /// 平坦标定测试靶场
+    Flat,
+}
+
+impl From<CliMap> for MapSelection {
+    fn from(value: CliMap) -> Self {
+        match value {
+            CliMap::Match => MapSelection::MatchArena,
+            CliMap::Flat => MapSelection::FlatArena,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliTranslation {
+    /// 原地静止
+    Static,
+    /// X 轴直线往返运动
+    Patrol,
+}
+
+impl From<CliTranslation> for TranslationMode {
+    fn from(value: CliTranslation) -> Self {
+        match value {
+            CliTranslation::Static => TranslationMode::Static,
+            CliTranslation::Patrol => TranslationMode::Patrol,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliRotation {
+    /// 停止旋转
+    Off,
+    /// 匀速小陀螺旋转
+    Constant,
+    /// 左右反复晃动 (中心对准发射车)
+    Wobble,
+    /// 三角函数变速旋转
+    Harmonic,
+}
+
+impl From<CliRotation> for RotationMode {
+    fn from(value: CliRotation) -> Self {
+        match value {
+            CliRotation::Off => RotationMode::Off,
+            CliRotation::Constant => RotationMode::Constant,
+            CliRotation::Wobble => RotationMode::Wobble,
+            CliRotation::Harmonic => RotationMode::Harmonic,
+        }
+    }
+}
+
+const AFTER_HELP_EXAMPLES: &str = "\
+常用示例 / Examples:
+  1. 启动 5 米匀速小陀螺:
+     daedalus --preset 5m-spin
+
+  2. 启动 5 米直线往返:
+     daedalus --preset 5m-patrol
+
+  3. 启动 5 米往返 + 匀速小陀螺 (并将转速设为 8 rad/s 顺时针):
+     daedalus --preset 5m-patrol-spin -w 8 --cw
+
+  4. 完全自定义参数 (7 米距离、往返 4 米、三角函数变速旋转):
+     daedalus -m flat -d 7 -t patrol --patrol-span 4 --patrol-speed 2 -r harmonic -w 6 --harmonic-amp 3
+
+  5. 启动 5 米左右反复晃动并自动开始 10 秒命中率评测:
+     daedalus --preset 5m-swing --benchmark 10
+";
+
+fn validate_positive(s: &str) -> Result<f32, String> {
+    let val: f32 = s
+        .parse()
+        .map_err(|_| format!("无效数值 '{s}'，请输入数字"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("数值必须大于 0，当前为 {val}"));
+    }
+    Ok(val)
+}
+
+fn validate_non_negative(s: &str) -> Result<f32, String> {
+    let val: f32 = s
+        .parse()
+        .map_err(|_| format!("无效数值 '{s}'，请输入数字"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("数值不能为负数，当前为 {val}"));
+    }
+    Ok(val)
+}
+
+/// RoboMaster 自瞄仿真器启动参数
+#[derive(Parser, Debug, Clone, Default)]
+#[command(
+    name = "daedalus",
+    version,
+    about = "Daedalus - RoboMaster 自瞄仿真训练场 (支持命令行直接启动固定测试场景)",
+    after_help = AFTER_HELP_EXAMPLES
+)]
+pub struct SimulatorCli {
+    /// 快捷测试预设 (可与后续单参数叠加覆盖)
+    #[arg(short = 'p', long = "preset", value_enum)]
+    pub preset: Option<TestPreset>,
+
+    /// 地图选择 (未指定时: 普通启动默认 match; 传入任意测试参数时默认 flat)
+    #[arg(short = 'm', long = "map", value_enum)]
+    pub map: Option<CliMap>,
+
+    /// 目标与发射车初始距离 (米, > 0)
+    #[arg(short = 'd', long = "distance", value_parser = validate_positive)]
+    pub distance: Option<f32>,
+
+    /// 目标平移模式
+    #[arg(short = 't', long = "translation", value_enum)]
+    pub translation: Option<CliTranslation>,
+
+    /// 往返平移跨度 / 距离 (米, > 0; 单传此项自动启用 patrol)
+    #[arg(long = "patrol-span", value_parser = validate_positive)]
+    pub patrol_span: Option<f32>,
+
+    /// 往返平移速度 (m/s, >= 0; 单传此项自动启用 patrol)
+    #[arg(long = "patrol-speed", value_parser = validate_non_negative)]
+    pub patrol_speed: Option<f32>,
+
+    /// 底盘旋转类型
+    #[arg(short = 'r', long = "rotation", value_enum)]
+    pub rotation: Option<CliRotation>,
+
+    /// 旋转角速度 (rad/s, >= 0; 用于 constant 转速或 harmonic 基准转速)
+    #[arg(short = 'w', long = "rot-speed", value_parser = validate_non_negative)]
+    pub rot_speed: Option<f32>,
+
+    /// 设为顺时针旋转 (默认逆时针 CCW)
+    #[arg(long = "cw", alias = "clockwise")]
+    pub clockwise: bool,
+
+    /// 三角变速波动幅度 (rad/s, >= 0; 单传此项自动启用 harmonic)
+    #[arg(long = "harmonic-amp", value_parser = validate_non_negative)]
+    pub harmonic_amp: Option<f32>,
+
+    /// 三角变速周期 (秒, > 0; 单传此项自动启用 harmonic)
+    #[arg(long = "harmonic-period", value_parser = validate_positive)]
+    pub harmonic_period: Option<f32>,
+
+    /// 三角变速周期性正反转切换间隔 (秒, > 0)
+    #[arg(long = "harmonic-reverse", value_parser = validate_positive)]
+    pub harmonic_reverse: Option<f32>,
+
+    /// 左右反复晃最大摆角 (度, >= 0; 单传此项自动启用 wobble)
+    #[arg(long = "wobble-angle", value_parser = validate_non_negative)]
+    pub wobble_angle: Option<f32>,
+
+    /// 左右反复晃周期 (秒, > 0; 单传此项自动启用 wobble)
+    #[arg(long = "wobble-period", value_parser = validate_positive)]
+    pub wobble_period: Option<f32>,
+
+    /// 启动时默认收起右侧测试抽屉面板 (按 ~ 或 F1 可随时打开)
+    #[arg(long = "hide-ui")]
+    pub hide_ui: bool,
+
+    /// 场景就绪后自动开启定时精度评测 (秒, > 0)
+    #[arg(long = "benchmark", value_parser = validate_positive)]
+    pub benchmark: Option<f32>,
+}
+
+impl SimulatorCli {
+    pub fn has_test_overrides(&self) -> bool {
+        self.preset.is_some()
+            || self.distance.is_some()
+            || self.translation.is_some()
+            || self.patrol_span.is_some()
+            || self.patrol_speed.is_some()
+            || self.rotation.is_some()
+            || self.rot_speed.is_some()
+            || self.clockwise
+            || self.harmonic_amp.is_some()
+            || self.harmonic_period.is_some()
+            || self.harmonic_reverse.is_some()
+            || self.wobble_angle.is_some()
+            || self.wobble_period.is_some()
+            || self.benchmark.is_some()
+    }
+
+    pub fn build_testing_resources(
+        &self,
+    ) -> (TargetKinematicsConfig, TestingUiState, BenchmarkState) {
+        let mut config = TargetKinematicsConfig::default();
+        let has_overrides = self.has_test_overrides();
+
+        // 1. Apply preset defaults first if specified
+        if let Some(preset) = self.preset {
+            config.selected_map = MapSelection::FlatArena;
+            config.distance = 5.0;
+            match preset {
+                TestPreset::Spin5m => {
+                    config.translation_mode = TranslationMode::Static;
+                    config.rotation_mode = RotationMode::Constant;
+                    config.constant_speed = 6.0;
+                    config.clockwise = false;
+                }
+                TestPreset::Patrol5m => {
+                    config.translation_mode = TranslationMode::Patrol;
+                    config.patrol_span = 5.0;
+                    config.patrol_speed = 1.5;
+                    config.rotation_mode = RotationMode::Off;
+                }
+                TestPreset::PatrolSpin5m => {
+                    config.translation_mode = TranslationMode::Patrol;
+                    config.patrol_span = 5.0;
+                    config.patrol_speed = 1.5;
+                    config.rotation_mode = RotationMode::Constant;
+                    config.constant_speed = 6.0;
+                    config.clockwise = false;
+                }
+                TestPreset::Swing5m => {
+                    config.translation_mode = TranslationMode::Static;
+                    config.rotation_mode = RotationMode::Wobble;
+                    config.wobble_max_angle_deg = 35.0;
+                    config.wobble_period = 2.0;
+                }
+                TestPreset::Composite5m => {
+                    config.translation_mode = TranslationMode::Patrol;
+                    config.patrol_span = 5.0;
+                    config.patrol_speed = 1.5;
+                    config.rotation_mode = RotationMode::Wobble;
+                    config.wobble_max_angle_deg = 30.0;
+                    config.wobble_period = 2.0;
+                }
+                TestPreset::Static5m => {
+                    config.translation_mode = TranslationMode::Static;
+                    config.rotation_mode = RotationMode::Off;
+                }
+            }
+        } else if has_overrides {
+            // Custom CLI test without explicit --map defaults to FlatArena
+            config.selected_map = MapSelection::FlatArena;
+        }
+
+        // 2. Apply explicit map override
+        if let Some(map) = self.map {
+            config.selected_map = map.into();
+        }
+
+        // 3. Distance & Translation overrides
+        if let Some(dist) = self.distance {
+            config.distance = dist;
+        }
+
+        if let Some(span) = self.patrol_span {
+            config.patrol_span = span;
+            if self.translation.is_none() {
+                config.translation_mode = TranslationMode::Patrol;
+            }
+        }
+
+        if let Some(speed) = self.patrol_speed {
+            config.patrol_speed = speed;
+            if self.translation.is_none() {
+                config.translation_mode = TranslationMode::Patrol;
+            }
+        }
+
+        if let Some(translation) = self.translation {
+            config.translation_mode = translation.into();
+        }
+
+        // 4. Rotation overrides
+        if let Some(amp) = self.harmonic_amp {
+            config.harmonic_amplitude = amp;
+            if self.rotation.is_none() {
+                config.rotation_mode = RotationMode::Harmonic;
+            }
+        }
+        if let Some(period) = self.harmonic_period {
+            config.harmonic_period = period;
+            if self.rotation.is_none() {
+                config.rotation_mode = RotationMode::Harmonic;
+            }
+        }
+        if let Some(rev) = self.harmonic_reverse {
+            config.harmonic_periodic_reverse = true;
+            config.harmonic_reverse_interval = rev;
+            if self.rotation.is_none() {
+                config.rotation_mode = RotationMode::Harmonic;
+            }
+        }
+
+        if let Some(angle) = self.wobble_angle {
+            config.wobble_max_angle_deg = angle;
+            if self.rotation.is_none() {
+                config.rotation_mode = RotationMode::Wobble;
+            }
+        }
+        if let Some(period) = self.wobble_period {
+            config.wobble_period = period;
+            if self.rotation.is_none() {
+                config.rotation_mode = RotationMode::Wobble;
+            }
+        }
+
+        if let Some(speed) = self.rot_speed {
+            config.constant_speed = speed;
+            config.harmonic_base_speed = speed;
+            if self.rotation.is_none() && config.rotation_mode == RotationMode::Off {
+                config.rotation_mode = RotationMode::Constant;
+            }
+        }
+
+        if self.clockwise {
+            config.clockwise = true;
+            if self.rotation.is_none() && config.rotation_mode == RotationMode::Off {
+                config.rotation_mode = RotationMode::Constant;
+            }
+        }
+
+        if let Some(rotation) = self.rotation {
+            config.rotation_mode = rotation.into();
+        }
+
+        // Keep translation phase centered at x=0 and mark startup reposition/clamp if requested
+        config.translation_phase = config.patrol_span.max(0.5) * 0.5;
+        if has_overrides || self.map.is_some() {
+            config.pending_reposition = true;
+            config.pending_map_clamp = true;
+        }
+
+        let ui_state = TestingUiState {
+            drawer_open: !self.hide_ui,
+        };
+
+        let mut benchmark = BenchmarkState::default();
+        if let Some(duration) = self.benchmark {
+            benchmark.target_duration = duration;
+            benchmark.pending_auto_start = Some(duration);
+        }
+
+        (config, ui_state, benchmark)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_help_renders_and_mentions_examples_and_options() {
+        let mut cmd = SimulatorCli::command();
+        let help = cmd.render_help().to_string();
+        assert!(help.contains("--preset"));
+        assert!(help.contains("5m-patrol-spin"));
+        assert!(help.contains("--distance"));
+        assert!(help.contains("--patrol-span"));
+        assert!(help.contains("--rotation"));
+        assert!(help.contains("--rot-speed"));
+        assert!(help.contains("--cw"));
+    }
+
+    #[test]
+    fn default_cli_preserves_match_arena_and_stationary_defaults() {
+        let cli = SimulatorCli::try_parse_from(["daedalus"]).unwrap();
+        assert!(!cli.has_test_overrides());
+        let (cfg, ui, bench) = cli.build_testing_resources();
+        assert_eq!(cfg.selected_map, MapSelection::MatchArena);
+        assert_eq!(cfg.translation_mode, TranslationMode::Static);
+        assert_eq!(cfg.rotation_mode, RotationMode::Off);
+        assert_eq!(cfg.distance, 5.0);
+        assert!(ui.drawer_open);
+        assert_eq!(bench.pending_auto_start, None);
+    }
+
+    #[test]
+    fn preset_patrol_spin_with_speed_and_cw_override_works() {
+        let cli = SimulatorCli::try_parse_from([
+            "daedalus",
+            "--preset",
+            "5m-patrol-spin",
+            "-w",
+            "9.5",
+            "--cw",
+            "--hide-ui",
+            "--benchmark",
+            "15",
+        ])
+        .unwrap();
+
+        let (cfg, ui, bench) = cli.build_testing_resources();
+        assert_eq!(cfg.selected_map, MapSelection::FlatArena);
+        assert_eq!(cfg.distance, 5.0);
+        assert_eq!(cfg.translation_mode, TranslationMode::Patrol);
+        assert_eq!(cfg.patrol_span, 5.0);
+        assert_eq!(cfg.rotation_mode, RotationMode::Constant);
+        assert_eq!(cfg.constant_speed, 9.5);
+        assert!(cfg.clockwise);
+        assert!(!ui.drawer_open);
+        assert_eq!(bench.pending_auto_start, Some(15.0));
+    }
+
+    #[test]
+    fn custom_cli_infers_flat_arena_patrol_and_harmonic_modes() {
+        let cli = SimulatorCli::try_parse_from([
+            "daedalus",
+            "-d",
+            "7.5",
+            "--patrol-span",
+            "4.0",
+            "--patrol-speed",
+            "2.0",
+            "-w",
+            "6.0",
+            "--harmonic-amp",
+            "3.5",
+            "--harmonic-reverse",
+            "2.5",
+        ])
+        .unwrap();
+
+        let (cfg, _, _) = cli.build_testing_resources();
+        assert_eq!(cfg.selected_map, MapSelection::FlatArena);
+        assert_eq!(cfg.distance, 7.5);
+        assert_eq!(cfg.translation_mode, TranslationMode::Patrol);
+        assert_eq!(cfg.patrol_span, 4.0);
+        assert_eq!(cfg.patrol_speed, 2.0);
+        assert_eq!(cfg.rotation_mode, RotationMode::Harmonic);
+        assert_eq!(cfg.harmonic_base_speed, 6.0);
+        assert_eq!(cfg.harmonic_amplitude, 3.5);
+        assert!(cfg.harmonic_periodic_reverse);
+        assert_eq!(cfg.harmonic_reverse_interval, 2.5);
+    }
+
+    #[test]
+    fn explicit_match_map_and_rotation_off_override_inferred_modes() {
+        let cli = SimulatorCli::try_parse_from([
+            "daedalus",
+            "-m",
+            "match",
+            "-d",
+            "8",
+            "-w",
+            "5",
+            "-r",
+            "off",
+        ])
+        .unwrap();
+
+        let (cfg, _, _) = cli.build_testing_resources();
+        assert_eq!(cfg.selected_map, MapSelection::MatchArena);
+        assert_eq!(cfg.distance, 8.0);
+        assert_eq!(cfg.rotation_mode, RotationMode::Off);
+    }
+}

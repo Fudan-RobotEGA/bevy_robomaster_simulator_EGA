@@ -19,7 +19,7 @@ impl Plugin for PatrolPlugin {
 pub struct PatrolRobot;
 
 #[derive(Component)]
-struct PatrolLabel;
+pub struct PatrolLabel;
 
 #[derive(Resource, Default)]
 pub struct PatrolState(Option<Patrol>);
@@ -27,6 +27,10 @@ pub struct PatrolState(Option<Patrol>);
 impl PatrolState {
     pub fn active(&self) -> bool {
         self.0.is_some()
+    }
+
+    pub fn stop(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -46,7 +50,7 @@ fn spawn_button(mut commands: Commands, config: Res<SimulationConfig>) {
             Node {
                 position_type: PositionType::Absolute,
                 top: px(12),
-                right: px(12),
+                left: px(12),
                 padding: UiRect::axes(px(12), px(8)),
                 ..default()
             },
