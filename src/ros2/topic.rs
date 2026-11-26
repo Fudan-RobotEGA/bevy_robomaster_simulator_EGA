@@ -8,7 +8,7 @@ use futures::channel::mpsc::{Sender, TryRecvError};
 use r2r::geometry_msgs::msg::PoseStamped;
 use r2r::rm_interfaces::msg::GimbalCmd;
 use r2r::sensor_msgs::msg::{CameraInfo, CompressedImage, Image, JointState, PointCloud2};
-use r2r::std_msgs::msg::String as RosString;
+use r2r::std_msgs::msg::{Bool, String as RosString};
 use r2r::tf2_msgs::msg::TFMessage;
 use r2r::visualization_msgs::msg::Marker;
 use r2r::{Node, QosProfile, WrappedTypesupport};
@@ -241,5 +241,6 @@ topic!(
         "/rm_gimbal/cmd" as GimbalCmd as GimbalCmdTopic with QosProfile::sensor_data();
         "/simulator/gimbal_cmd" as GimbalCmd as SimGimbalCmdTopic with QosProfile::sensor_data();
         "/simulator/gimbal_setpoint" as JointState as SimGimbalSetpointTopic with QosProfile::sensor_data();
+        "/simulator/fire_advice" as Bool as SimFireAdviceTopic with QosProfile::sensor_data();
     }
 );

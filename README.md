@@ -103,11 +103,46 @@
 * `/simulator/gimbal_cmd`：仿真连接器专用云台命令，只驱动转向
 * `/simulator/gimbal_setpoint`：EGAIM 仿真入口使用的 `sensor_msgs/msg/JointState`。`frame_id=map`，`yaw` 和 `pitch` 为绝对角，单位为弧度。空关节数组释放控制。
 
-### EGAIM 单机接入
+### AGX Orin 上启动 Bevy 与 EGAIM
 
-Bevy 与 EGAIM 在同一台 Linux 机器上运行时，可使用 Talos 传输 1440×1080 RGB8 图像，并保留 ROS2 姿态反馈和虚拟云台控制。加载 ROS2 Humble 及本仓库的 `rm_interfaces` 后，用 `cargo build --locked --release --features ros2 --bin daedalus` 构建 Bevy（默认功能包含 `talos`）。
+AGX 上的两个程序通过 Talos 共享内存传输 1440×1080 RGB8 图像，通过本机 ROS 2 Jazzy 传输云台状态、控制和开火建议。打开两个终端，按顺序运行下面的命令。每行都是一条独立命令，粘贴时不要在行尾添加反斜杠。
 
-启动 Bevy 前设置 `DAEDALUS_TALOS_LOCAL=1`，由 Talos 独占彩色采集。创建用户可写的共享内存目录，例如 `/dev/shm/bevy-talos-$UID`，将 Bevy 的 `TALOS_SHM_DIR` 和 2027_EGAIM `simulator` 分支的 `ega_aim_simulation --talos-dir` 指向同一个目录。先启动 Bevy，再启动 EGAIM。两边使用相同的 `ROS_DOMAIN_ID`、`ROS_LOCALHOST_ONLY=1` 和 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`。保留预览窗口时，可在机器人视角按 F5 启用控制。
+在第一个终端启动 Bevy：
+
+```bash
+cd "$HOME/ega-agx-simulator/bevy-6795e43"
+source /opt/ros/jazzy/setup.bash
+source ros-install/local_setup.bash
+export PATH="$HOME/.cargo/bin:$PATH"
+export ROS_DOMAIN_ID=43 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST RMW_IMPLEMENTATION=rmw_fastrtps_cpp TALOS_SHM_DIR=/dev/shm/daedalus-agx
+unset ROS_LOCALHOST_ONLY
+mkdir -p "$TALOS_SHM_DIR"
+export DAEDALUS_TALOS_LOCAL=1 WGPU_BACKEND=vulkan
+bevy_dylib="$(find target/release -type f -name 'libbevy_dylib*.so' -print -quit)"
+runtime_dir="${bevy_dylib%/*}"
+export LD_LIBRARY_PATH="target/release${runtime_dir:+:$runtime_dir}:$(rustc --print target-libdir)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec ./target/release/daedalus
+```
+
+等待 Bevy 窗口和 Talos 图像采集就绪后，在第二个终端启动 EGAIM：
+
+```bash
+cd "$HOME/ega-agx-simulator/egaim-7f94c99"
+source /opt/ros/jazzy/setup.bash
+export PATH="$HOME/.cargo/bin:$PATH"
+export ROS_DOMAIN_ID=43 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST RMW_IMPLEMENTATION=rmw_fastrtps_cpp TALOS_SHM_DIR=/dev/shm/daedalus-agx
+unset ROS_LOCALHOST_ONLY
+exec ./build/ega_aim_simulation --config next/configs/auto_aim_simulation.yaml --talos-dir "$TALOS_SHM_DIR"
+```
+
+按 `Ctrl+C` 分别停止两个程序。两者都退出后，可清理 Talos 共享内存文件：
+
+```bash
+rm -f "$TALOS_SHM_DIR/talos_ipc_meta" "$TALOS_SHM_DIR/talos_ipc_image_pool"
+rmdir "$TALOS_SHM_DIR"
+```
+
+进入 Bevy 机器人视角后按 F5 启用 EGAIM 云台控制；开火建议为真时，仍需按住空格键才会发射。
 
 ### 快速启动与命令行测试
 
@@ -186,8 +221,11 @@ start_simulator.bat -m flat -d 7 -t patrol --patrol-span 4 --patrol-speed 2 -r h
    * `Reset to 5m Stationary`：红键一键复位目标至 5m 静止并回正底盘角度。
 4. **运动与转速细调（Kinematics & Speed Control）**
    * **旋转模式**：`Rot: OFF`（静止）、`Constant`（匀速）、`Swing`（左右反复晃，中心自动对准发射车）、`Harmonic`（三角函数变速）。
-   * **平移模式**：`Move: Static`（原地）、`Patrol Line`（X 轴往返巡逻）。
-   * **速度与方向**：`- Dec` / `+ Inc`（以 1 rad/s 步进调节，范围 `0.5 ~ 20.0 rad/s`）、`CW/CCW` 实时反转旋转方向。
+   * **平移模式与速度**：`Move: Static`（原地）、`Patrol`（X 轴往返巡逻），右侧 `-` / `+` 可调节平移线速度（`0.2 ~ 6.0 m/s`，每次步进 `0.5 m/s`）。
+   * **基准转速与方向**：`- Dec` / `+ Inc`（以 1 rad/s 步进调节，范围 `0.5 ~ 20.0 rad/s`，同时作用于匀速旋转与三角变速基准转速 `w0`）、`CW/CCW` 实时反转旋转方向。
+   * **变速与摇摆参数面板**（调整时自动激活对应模式并即时生效）：
+     * **三角函数变速（`Harmonic`）**：`Amp-` / `Amp+` 调节变速幅度 $A$（`0.0 ~ 15.0 rad/s`，步进 `0.5`）；`T-` / `T+` 调节变速周期 $T$（`0.4 ~ 10.0s`，步进 `0.2s`）；`AutoRev` 开关周期性自动正反转，`RevT-` / `RevT+` 调节换向间隔（`0.5 ~ 15.0s`，步进 `0.5s`）。
+     * **左右反复晃（`Swing`）**：`Ang-` / `Ang+` 调节最大摆角（`5 ~ 90 deg`，步进 `5 deg`）；`SwT-` / `SwT+` 调节晃动周期（`0.4 ~ 10.0s`，步进 `0.2s`）。
 5. **自动化命中精度评测（Hit Accuracy Benchmark）**
    * 点击 `> 10s Test` 或 `> 30s Stress` 开启倒计时评测，实时统计本轮评测与全局累计的**命中数 / 发射数 / 命中率**；点击 `Reset` 清零计数。
 

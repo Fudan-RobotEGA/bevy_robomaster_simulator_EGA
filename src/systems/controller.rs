@@ -3,7 +3,8 @@ use bevy::prelude::*;
 use core::time::Duration;
 use std::sync::atomic::Ordering;
 
-use crate::components::SubscribeAutoAim;
+use crate::components::{AutoAimFireAdvice, SubscribeAutoAim};
+use bevy::time::Real;
 
 const GAMEPAD_STICK_DEADZONE: f32 = 0.12;
 const GAMEPAD_TRIGGER_THRESHOLD: f32 = 0.35;
@@ -21,7 +22,7 @@ impl ControllerHelp {
         Self {
             source: "keyboard",
             manual: "F3 Camera | WASD Move | Arrows Aim | Space Shoot | G Dart | Q Gyro | U Remote Gyro | F5 AutoAim | Tab Slapper",
-            auto_aim: "F5 AutoAim Off | WASD Move | Q Gyro | U Remote Gyro | external fire_advice shoots | Tab Slapper",
+            auto_aim: "F5 AutoAim Off | WASD Move | Q Gyro | U Remote Gyro | Space + external fire_advice shoots | Tab Slapper",
         }
     }
 
@@ -29,7 +30,7 @@ impl ControllerHelp {
         Self {
             source: "xbox",
             manual: "View Camera | LS Move | L3 Boost | DPad Slapper Move | RS Aim | R3+RS Slapper Roll/Pitch | LB Gyro | Y Slapper Gyro | RB Shoot | X Dart | hold RT AutoAim",
-            auto_aim: "release RT AutoAim Off | LS Move | L3 Boost | DPad Slapper Move | R3+RS Slapper Roll/Pitch | LB Gyro | Y Slapper Gyro | external fire_advice shoots",
+            auto_aim: "release RT AutoAim Off | LS Move | L3 Boost | DPad Slapper Move | R3+RS Slapper Roll/Pitch | LB Gyro | Y Slapper Gyro | fire advice + RB shoots",
         }
     }
 }
@@ -353,9 +354,11 @@ pub fn sample_gamepad_controller(
 pub fn update_auto_aim_subscription(
     controller: Res<ControllerState>,
     enabled: Res<SubscribeAutoAim>,
+    mut fire_advice: ResMut<AutoAimFireAdvice>,
 ) {
     let active = controller.auto_aim_active();
     if enabled.swap(active, Ordering::AcqRel) != active {
+        fire_advice.clear();
         info!(
             "Auto-aim subscription is now {}.",
             if active { "ENABLED" } else { "DISABLED" }
@@ -363,8 +366,15 @@ pub fn update_auto_aim_subscription(
     }
 }
 
-pub fn controller_shoot_pressed(controller: Res<ControllerState>) -> bool {
+pub fn controller_shoot_pressed(
+    controller: Res<ControllerState>,
+    enabled: Res<SubscribeAutoAim>,
+    fire_advice: Res<AutoAimFireAdvice>,
+    real_time: Res<Time<Real>>,
+) -> bool {
     controller.controlled.shoot
+        && (!enabled.load(Ordering::Acquire)
+            || fire_advice.is_firing(real_time.elapsed()))
 }
 
 pub fn controller_dart_just_pressed(controller: Res<ControllerState>) -> bool {

@@ -3,7 +3,7 @@ use crate::capture::CaptureSource;
 use crate::capture::driver::{CaptureConfig, CapturedFrameKind};
 use crate::components::{
     CameraMode, Controlled, FollowingType, InfantryChassis, InfantryGimbal, InfantryLaunchOffset,
-    SubscribeAutoAim,
+    AutoAimFireAdvice, SubscribeAutoAim,
 };
 use crate::config::SimulationConfig;
 use crate::robomaster::prelude::{ArmorRoot, PowerRune, RuneIndex, TechCore, tech_core_state_json};
@@ -12,7 +12,7 @@ use crate::ros2::livox::{RosLivoxContext, RosLivoxPlugin};
 use crate::ros2::prelude::AverageRateLimiter;
 use crate::ros2::prelude::transform;
 use crate::ros2::topic::*;
-use crate::systems::{GimbalAimTarget, GimbalAimTracker, projectile_launch};
+use crate::systems::{ControllerState, GimbalAimTarget, GimbalAimTracker, projectile_launch};
 use crate::util::entity_query::HierarchyQuery;
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
@@ -345,6 +345,9 @@ fn process_subscription(
     gimbal_cmd: ResMut<TopicSubscriber<GimbalCmdTopic>>,
     sim_gimbal_cmd: Res<TopicSubscriber<SimGimbalCmdTopic>>,
     sim_setpoint: Res<TopicSubscriber<SimGimbalSetpointTopic>>,
+    sim_fire_advice: Res<TopicSubscriber<SimFireAdviceTopic>>,
+    mut fire_advice: ResMut<AutoAimFireAdvice>,
+    controller: Res<ControllerState>,
     mut fire_rate_limiter: ResMut<FireRateLimiter>,
     mut sim_target_expires: Local<Option<Duration>>,
     gimbal: Single<
@@ -359,6 +362,9 @@ fn process_subscription(
 ) {
     let (gimbal_entity, mut tracker) = gimbal.into_inner();
     fire_rate_limiter.tick(time.delta());
+    while let Ok(Some(message)) = sim_fire_advice.try_recv() {
+        fire_advice.update(message.data, real_time.elapsed());
+    }
     let legacy_target = |cmd: &GimbalCmd| {
         (cmd.distance != -1.0)
             .then(|| GimbalAimTarget::from_solver_degrees(cmd.yaw as f32, cmd.pitch as f32))
@@ -398,7 +404,7 @@ fn process_subscription(
             return;
         };
         *sim_target_expires = is_simulator.then(|| real_time.elapsed() + SIM_GIMBAL_TIMEOUT);
-        if fire {
+        if fire && controller.controlled.shoot {
             if fire_rate_limiter.allow() {
                 commands.queue(|w: &mut World| {
                     w.run_system_once(projectile_launch).unwrap();
@@ -460,6 +466,9 @@ mod tests {
             .insert_resource(TopicSubscriber::<GimbalCmdTopic>::new())
             .insert_resource(TopicSubscriber::<SimGimbalCmdTopic>::new())
             .insert_resource(TopicSubscriber::<SimGimbalSetpointTopic>::new())
+            .insert_resource(TopicSubscriber::<SimFireAdviceTopic>::new())
+            .insert_resource(AutoAimFireAdvice::default())
+            .insert_resource(ControllerState::default())
             .insert_resource(FireRateLimiter(AverageRateLimiter::from_hz(10.0)))
             .add_systems(Update, process_subscription);
         let gimbal = app
