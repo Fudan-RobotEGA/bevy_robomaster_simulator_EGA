@@ -264,8 +264,12 @@ start_simulator.bat -m flat -d 7 -t patrol --patrol-span 4 --patrol-speed 2 -r h
 | 功能   | 按键              |
 |------|-----------------|
 | 移动   | `I` `J` `K` `L` |
-| 底盘旋转 | `U` `O`         |
+| 底盘旋转 | `U` 切换陀螺     |
 | 云台旋转 | `F` `V` `C` `B` |
+
+#### RustDesk 键盘兼容
+
+通过 RustDesk 控制 AGX 时，可在启动 Bevy 前设置 `export DAEDALUS_RUSTDESK_KEYBOARD=1`。兼容模式会识别己方底盘、云台和空格，以及假人底盘和云台的重复短按。假人底盘在此模式下使用 `U` 和 `O` 按住向两个方向旋转。停止收到重复事件约 80 ms 后结束按住状态，窗口失焦时立即清除。
 
 #### 假人切换
 

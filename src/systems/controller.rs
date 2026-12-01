@@ -1,5 +1,8 @@
+use bevy::input::ButtonState;
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
+use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use core::time::Duration;
 use std::sync::atomic::Ordering;
 
@@ -9,6 +12,88 @@ use bevy::time::Real;
 const GAMEPAD_STICK_DEADZONE: f32 = 0.12;
 const GAMEPAD_TRIGGER_THRESHOLD: f32 = 0.35;
 const PRECISE_GIMBAL_SCALE: f32 = 0.35;
+const RUSTDESK_PULSE_MAX: Duration = Duration::from_millis(25);
+const RUSTDESK_REPEAT_GAP: Duration = Duration::from_millis(80);
+const RUSTDESK_KEYS: [KeyCode; 19] = [
+    KeyCode::KeyW,
+    KeyCode::KeyA,
+    KeyCode::KeyS,
+    KeyCode::KeyD,
+    KeyCode::ArrowLeft,
+    KeyCode::ArrowRight,
+    KeyCode::ArrowUp,
+    KeyCode::ArrowDown,
+    KeyCode::Space,
+    KeyCode::KeyI,
+    KeyCode::KeyJ,
+    KeyCode::KeyK,
+    KeyCode::KeyL,
+    KeyCode::KeyF,
+    KeyCode::KeyV,
+    KeyCode::KeyC,
+    KeyCode::KeyB,
+    KeyCode::KeyU,
+    KeyCode::KeyO,
+];
+
+#[derive(Clone, Copy, Default)]
+struct RustDeskKey {
+    down_since: Option<Duration>,
+    pressed_this_frame: bool,
+    last_pulse: Option<Duration>,
+    pulse_count: u8,
+}
+
+impl RustDeskKey {
+    fn update(&mut self, state: ButtonState, now: Duration) {
+        match state {
+            ButtonState::Pressed => {
+                self.down_since.get_or_insert(now);
+                self.pressed_this_frame = true;
+            }
+            ButtonState::Released => {
+                let Some(down_since) = self.down_since.take() else {
+                    return;
+                };
+                if now - down_since > RUSTDESK_PULSE_MAX {
+                    self.last_pulse = None;
+                    self.pulse_count = 0;
+                } else if self.last_pulse != Some(now) {
+                    let recent = self
+                        .last_pulse
+                        .is_some_and(|last| now - last <= RUSTDESK_REPEAT_GAP);
+                    self.pulse_count = if recent { self.pulse_count.saturating_add(1) } else { 1 };
+                    self.last_pulse = Some(now);
+                }
+            }
+        }
+    }
+
+    fn pressed(&self, now: Duration) -> bool {
+        self.down_since.is_some()
+            || self.pressed_this_frame
+            || (self.pulse_count >= 3
+                && self
+                    .last_pulse
+                    .is_some_and(|last| now - last <= RUSTDESK_REPEAT_GAP))
+    }
+}
+
+/// Restore held input from the short pulses RustDesk sends to an X11 window.
+#[derive(Resource, Default)]
+pub struct RustDeskKeyboard {
+    keys: [RustDeskKey; RUSTDESK_KEYS.len()],
+}
+
+impl RustDeskKeyboard {
+    fn key_index(key: KeyCode) -> Option<usize> {
+        RUSTDESK_KEYS.iter().position(|&tracked| tracked == key)
+    }
+
+    fn pressed(&self, key: KeyCode, now: Duration) -> Option<bool> {
+        Self::key_index(key).map(|index| self.keys[index].pressed(now))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ControllerHelp {
@@ -216,8 +301,38 @@ pub fn clear_controller_input(mut controller: ResMut<ControllerState>) {
 pub fn sample_keyboard_controller(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut controller: ResMut<ControllerState>,
+    mut rustdesk: Option<ResMut<RustDeskKeyboard>>,
+    mut key_events: MessageReader<KeyboardInput>,
+    mut focus_lost: MessageReader<KeyboardFocusLost>,
+    primary_window: Query<(Entity, &Window), With<PrimaryWindow>>,
+    time: Res<Time<Real>>,
 ) {
-    let keyboard_used = keyboard_controller_active(&keyboard);
+    let now = time.elapsed();
+    if let Some(rustdesk) = rustdesk.as_deref_mut() {
+        let window = primary_window.single().ok();
+        let lost_focus = focus_lost.read().count() > 0;
+        if let Some((window, _)) = window.filter(|(_, window)| window.focused && !lost_focus) {
+            for key in &mut rustdesk.keys {
+                key.pressed_this_frame = false;
+            }
+            for event in key_events.read().filter(|event| event.window == window) {
+                if let Some(index) = RustDeskKeyboard::key_index(event.key_code) {
+                    rustdesk.keys[index].update(event.state, now);
+                }
+            }
+        } else {
+            *rustdesk = RustDeskKeyboard::default();
+            key_events.clear();
+        }
+    }
+    let pressed = |key| {
+        rustdesk
+            .as_deref()
+            .and_then(|rustdesk| rustdesk.pressed(key, now))
+            .unwrap_or_else(|| keyboard.pressed(key))
+    };
+    let keyboard_used = keyboard_controller_active(&keyboard, &pressed)
+        || (rustdesk.is_some() && (pressed(KeyCode::KeyU) || pressed(KeyCode::KeyO)));
     if keyboard_used {
         controller.use_help(ControllerHelp::keyboard());
         controller.clear_gamepad();
@@ -225,14 +340,14 @@ pub fn sample_keyboard_controller(
     if keyboard.just_pressed(KeyCode::KeyQ) {
         controller.toggle_controlled_chassis_spin();
     }
-    if keyboard.just_pressed(KeyCode::KeyU) {
+    if rustdesk.is_none() && keyboard.just_pressed(KeyCode::KeyU) {
         controller.toggle_remote_chassis_spin();
     }
 
     let controlled_chassis_yaw = controller.controlled_chassis_spin.yaw_input();
     let controlled = &mut controller.controlled;
     controlled.add_movement(keyboard_vec2(
-        &keyboard,
+        &pressed,
         KeyCode::KeyW,
         KeyCode::KeyA,
         KeyCode::KeyS,
@@ -240,19 +355,23 @@ pub fn sample_keyboard_controller(
     ));
     controlled.add_chassis(controlled_chassis_yaw, 0.0, 0.0);
     controlled.add_gimbal(Vec2::new(
-        keyboard_axis(&keyboard, KeyCode::ArrowLeft, KeyCode::ArrowRight),
-        keyboard_axis(&keyboard, KeyCode::ArrowUp, KeyCode::ArrowDown),
+        keyboard_axis(&pressed, KeyCode::ArrowLeft, KeyCode::ArrowRight),
+        keyboard_axis(&pressed, KeyCode::ArrowUp, KeyCode::ArrowDown),
     ));
     controlled.boost |= keyboard.pressed(KeyCode::ShiftLeft);
-    controlled.shoot |= keyboard.pressed(KeyCode::Space);
+    controlled.shoot |= pressed(KeyCode::Space);
     controlled.dart_just_pressed |= keyboard.just_pressed(KeyCode::KeyG);
     controlled.switch_slapper_just_pressed |= keyboard.just_pressed(KeyCode::Tab);
     controlled.switch_camera_just_pressed |= keyboard.just_pressed(KeyCode::F3);
 
-    let remote_chassis_yaw = controller.remote_chassis_spin.yaw_input();
+    let remote_chassis_yaw = if rustdesk.is_some() {
+        keyboard_axis(&pressed, KeyCode::KeyU, KeyCode::KeyO)
+    } else {
+        controller.remote_chassis_spin.yaw_input()
+    };
     let remote = &mut controller.remote;
     remote.add_movement(keyboard_vec2(
-        &keyboard,
+        &pressed,
         KeyCode::KeyI,
         KeyCode::KeyJ,
         KeyCode::KeyK,
@@ -260,18 +379,18 @@ pub fn sample_keyboard_controller(
     ));
     remote.add_chassis(
         remote_chassis_yaw,
-        keyboard_axis(&keyboard, KeyCode::BracketLeft, KeyCode::BracketRight),
-        keyboard_axis(&keyboard, KeyCode::Semicolon, KeyCode::Quote),
+        keyboard_axis(&pressed, KeyCode::BracketLeft, KeyCode::BracketRight),
+        keyboard_axis(&pressed, KeyCode::Semicolon, KeyCode::Quote),
     );
     if !keyboard.pressed(KeyCode::ShiftLeft) {
         remote.add_gimbal(Vec2::new(
-            keyboard_axis(&keyboard, KeyCode::KeyC, KeyCode::KeyB),
+            keyboard_axis(&pressed, KeyCode::KeyC, KeyCode::KeyB),
             0.0,
         ));
     }
     remote.add_gimbal(Vec2::new(
         0.0,
-        keyboard_axis(&keyboard, KeyCode::KeyF, KeyCode::KeyV),
+        keyboard_axis(&pressed, KeyCode::KeyF, KeyCode::KeyV),
     ));
     remote.boost |= keyboard.pressed(KeyCode::ShiftRight);
 
@@ -407,40 +526,33 @@ fn request_gamepad_rumble(
 }
 
 fn keyboard_vec2(
-    keyboard: &ButtonInput<KeyCode>,
+    pressed: &impl Fn(KeyCode) -> bool,
     forward: KeyCode,
     left: KeyCode,
     backward: KeyCode,
     right: KeyCode,
 ) -> Vec2 {
-    let mut input = Vec2::ZERO;
-    if keyboard.pressed(forward) {
-        input.y += 1.0;
-    }
-    if keyboard.pressed(backward) {
-        input.y -= 1.0;
-    }
-    if keyboard.pressed(right) {
-        input.x += 1.0;
-    }
-    if keyboard.pressed(left) {
-        input.x -= 1.0;
-    }
-    input
+    Vec2::new(
+        keyboard_axis(pressed, right, left),
+        keyboard_axis(pressed, forward, backward),
+    )
 }
 
-fn keyboard_axis(keyboard: &ButtonInput<KeyCode>, positive: KeyCode, negative: KeyCode) -> f32 {
+fn keyboard_axis(pressed: &impl Fn(KeyCode) -> bool, positive: KeyCode, negative: KeyCode) -> f32 {
     let mut input = 0.0;
-    if keyboard.pressed(positive) {
+    if pressed(positive) {
         input += 1.0;
     }
-    if keyboard.pressed(negative) {
+    if pressed(negative) {
         input -= 1.0;
     }
     input
 }
 
-fn keyboard_controller_active(keyboard: &ButtonInput<KeyCode>) -> bool {
+fn keyboard_controller_active(
+    keyboard: &ButtonInput<KeyCode>,
+    pressed: &impl Fn(KeyCode) -> bool,
+) -> bool {
     const HELD_KEYS: [KeyCode; 22] = [
         KeyCode::KeyW,
         KeyCode::KeyA,
@@ -474,7 +586,7 @@ fn keyboard_controller_active(keyboard: &ButtonInput<KeyCode>) -> bool {
         KeyCode::KeyU,
     ];
 
-    HELD_KEYS.iter().any(|&key| keyboard.pressed(key))
+    HELD_KEYS.iter().any(|&key| pressed(key))
         || EDGE_KEYS.iter().any(|&key| keyboard.just_pressed(key))
 }
 
