@@ -93,6 +93,8 @@
 * `/image_raw` / `image_compressed`
 * `/tf`
 * `/gimbal_pose`
+* `/chassis_velocity`（`geometry_msgs/msg/TwistStamped`）：底盘质心的 Avian 物理线速度和角速度，使用 `map` 坐标系，单位 m/s 和 rad/s。
+* `/gimbal_origin_velocity`（`geometry_msgs/msg/TwistStamped`）：将底盘线速度换算到云台原点，包含质心偏置产生的 `ω × r` 项。两路速度与 `/gimbal_pose` 同时间戳。
 * `/odom_pose`
 * `/camera_pose`
 * `/simulator/capture_pose`：机器人视角下与彩色帧同时间戳的相机位姿（`map` 坐标系）

@@ -201,7 +201,7 @@ fn main() {
                     update_auto_aim_subscription,
                     following_controls,
                     switch_slapper_control,
-                    vehicle_controls.run_if(|mode: Res<CameraMode>| mode.0 != FollowingType::Free),
+                    vehicle_controls,
                     remote_vehicle_controls,
                     gimbal_controls,
                     gimbal_pid_controls.run_if(|enabled: Res<SubscribeAutoAim>| {

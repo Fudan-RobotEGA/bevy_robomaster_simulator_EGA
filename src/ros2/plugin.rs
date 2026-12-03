@@ -2,7 +2,7 @@ use crate::arc_mutex;
 use crate::capture::CaptureSource;
 use crate::capture::driver::{CaptureConfig, CapturedFrameKind};
 use crate::components::{
-    CameraMode, Controlled, FollowingType, InfantryChassis, InfantryGimbal, InfantryLaunchOffset,
+    CameraMode, Controlled, FollowingType, Infantry, InfantryChassis, InfantryGimbal, InfantryLaunchOffset,
     AutoAimFireAdvice, SubscribeAutoAim,
 };
 use crate::config::SimulationConfig;
@@ -14,12 +14,13 @@ use crate::ros2::prelude::transform;
 use crate::ros2::topic::*;
 use crate::systems::{ControllerState, GimbalAimTarget, GimbalAimTracker, projectile_launch};
 use crate::util::entity_query::HierarchyQuery;
+use avian3d::prelude::{AngularVelocity, ComputedCenterOfMass, LinearVelocity};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use bevy::time::Real;
 use r2r::ClockType::SystemTime;
-use r2r::geometry_msgs::msg::{Point, Pose, PoseStamped, Vector3};
+use r2r::geometry_msgs::msg::{Point, Pose, PoseStamped, Twist, TwistStamped, Vector3};
 use r2r::rm_interfaces::msg::GimbalCmd;
 use r2r::sensor_msgs::msg::JointState;
 use r2r::std_msgs::msg::{ColorRGBA, String as RosString};
@@ -134,14 +135,25 @@ fn capture_rune(
     clock: ResMut<RoboMasterClock>,
     tf_publisher: ResMut<TopicPublisher<GlobalTransformTopic>>,
     gimbal_pose_pub: ResMut<TopicPublisher<GimbalPoseTopic>>,
-    odom_pose_pub: ResMut<TopicPublisher<OdomPoseTopic>>,
-    muzzle_pose_pub: ResMut<TopicPublisher<MuzzlePoseTopic>>,
-    camera_pose_pub: ResMut<TopicPublisher<CameraPoseTopic>>,
+    motion_publishers: (
+        Res<TopicPublisher<ChassisVelocityTopic>>,
+        Res<TopicPublisher<GimbalOriginVelocityTopic>>,
+    ),
+    chassis_motion: Query<
+        (&GlobalTransform, &LinearVelocity, &AngularVelocity, &ComputedCenterOfMass),
+        (With<Controlled>, With<Infantry>),
+    >,
+    origin_publishers: (
+        Res<TopicPublisher<OdomPoseTopic>>,
+        Res<TopicPublisher<MuzzlePoseTopic>>,
+        Res<TopicPublisher<CameraPoseTopic>>,
+    ),
     center: Query<(Entity, &GlobalTransform)>,
     qq: HierarchyQuery,
     armor: Query<(Entity, &GlobalTransform, &ArmorRoot)>,
     marker_pub: ResMut<TopicPublisher<OutpostMarkerTopic>>,
 ) {
+    let (odom_pose_pub, muzzle_pose_pub, camera_pose_pub) = origin_publishers;
     let cam_transform = camera.into_inner();
     let gimbal = gimbal.into_inner();
     let cam_rel = cam_transform.reparented_to(gimbal);
@@ -293,11 +305,9 @@ fn capture_rune(
     tf_publisher.publish(TFMessage {
         transforms: transform_stamped,
     });
+    let header = Header { stamp, frame_id: "map".to_string() };
     gimbal_pose_pub.publish(PoseStamped {
-        header: Header {
-            stamp,
-            frame_id: "map".to_string(),
-        },
+        header: header.clone(),
         pose: Pose {
             position: Point {
                 x: gimbal_pose.translation.x,
@@ -307,6 +317,22 @@ fn capture_rune(
             orientation: gimbal_pose.rotation,
         },
     });
+    if let Ok((body, linear, angular, center_of_mass)) = chassis_motion.single() {
+        // Avian's linear velocity belongs to the center of mass.
+        let center = body.translation() + body.rotation() * center_of_mass.0;
+        let gimbal_velocity = linear.0 + angular.0.cross(gimbal.translation() - center);
+        if linear.0.is_finite() && angular.0.is_finite() && gimbal_velocity.is_finite() {
+            let twist_at = |velocity| TwistStamped {
+                header: header.clone(),
+                twist: Twist {
+                    linear: transform(Transform::from_translation(velocity)).translation,
+                    angular: transform(Transform::from_translation(angular.0)).translation,
+                },
+            };
+            motion_publishers.0.publish(twist_at(linear.0));
+            motion_publishers.1.publish(twist_at(gimbal_velocity));
+        }
+    }
 }
 
 fn decode_sim_setpoint(msg: &JointState) -> Result<Option<GimbalAimTarget>, ()> {
@@ -642,7 +668,7 @@ impl Plugin for ROS2Plugin {
                 process_subscription
                     .run_if(|enabled: Res<SubscribeAutoAim>| enabled.load(Ordering::Acquire)),
             )
-            .add_systems(Update, capture_rune.after(TransformSystems::Propagate))
+            .add_systems(PostUpdate, capture_rune.after(TransformSystems::Propagate))
             .add_systems(Update, publish_tech_core_state)
             .insert_resource(SpinThreadHandle(Some(thread::spawn(move || {
                 while !signal_arc.load(Ordering::Acquire) {

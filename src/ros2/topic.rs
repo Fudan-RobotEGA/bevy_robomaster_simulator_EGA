@@ -5,7 +5,7 @@ use bevy::tasks::futures_lite::future::block_on;
 use futures::SinkExt;
 use futures::channel::mpsc;
 use futures::channel::mpsc::{Sender, TryRecvError};
-use r2r::geometry_msgs::msg::PoseStamped;
+use r2r::geometry_msgs::msg::{PoseStamped, TwistStamped};
 use r2r::rm_interfaces::msg::GimbalCmd;
 use r2r::sensor_msgs::msg::{CameraInfo, CompressedImage, Image, JointState, PointCloud2};
 use r2r::std_msgs::msg::{Bool, String as RosString};
@@ -231,6 +231,8 @@ topic!(
         "/tf" as TFMessage as GlobalTransformTopic;
         "/simulator/marker" as Marker as OutpostMarkerTopic;
         "/gimbal_pose" as PoseStamped as GimbalPoseTopic;
+        "/chassis_velocity" as TwistStamped as ChassisVelocityTopic;
+        "/gimbal_origin_velocity" as TwistStamped as GimbalOriginVelocityTopic;
         "/odom_pose" as PoseStamped as OdomPoseTopic;
         "/muzzle_pose" as PoseStamped as MuzzlePoseTopic;
         "/camera_pose" as PoseStamped as CameraPoseTopic;

@@ -9,6 +9,7 @@ use crate::testing::benchmark::BenchmarkState;
 use crate::testing::kinematics::{
     MapSelection, RotationMode, TargetKinematicsConfig, TranslationMode,
 };
+use crate::testing::own_patrol::OwnPatrol;
 
 #[derive(Resource)]
 pub struct TestingUiState {
@@ -47,6 +48,9 @@ pub enum UiAction {
     // Modes
     SetTranslation(TranslationMode),
     PatrolSpeedDelta(f32),
+    ToggleOwnPatrol,
+    OwnPatrolSpeedDelta(f32),
+    OwnPatrolSpanDelta(f32),
     SetRotation(RotationMode),
     SpeedDelta(f32),
     ToggleDirection,
@@ -70,6 +74,12 @@ pub struct SpeedText;
 
 #[derive(Component)]
 pub struct PatrolSpeedText;
+
+#[derive(Component)]
+pub enum OwnPatrolText {
+    Speed,
+    Span,
+}
 
 #[derive(Component)]
 pub struct HarmonicAmpText;
@@ -306,6 +316,27 @@ pub fn setup_testing_ui(mut commands: Commands) {
                         TextColor(Color::srgb(0.9, 0.8, 0.3)),
                     )
                 ]
+            ),
+
+            (
+                Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, ..default() },
+                children![
+                    create_btn(UiAction::ToggleOwnPatrol, "Own strafe", COLOR_NORMAL, None),
+                    create_btn(UiAction::OwnPatrolSpeedDelta(-0.2), " - ", COLOR_NORMAL, None),
+                    create_btn(UiAction::OwnPatrolSpeedDelta(0.2), " + ", COLOR_NORMAL, None),
+                    (OwnPatrolText::Speed, Text::new(" OFF 1.5m/s"), font_spec(11.0),
+                        TextColor(Color::srgb(0.9, 0.8, 0.3))),
+                ],
+            ),
+            (
+                Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, ..default() },
+                children![
+                    (Text::new("Own strafe span"), font_spec(11.0)),
+                    create_btn(UiAction::OwnPatrolSpanDelta(-0.5), " - ", COLOR_NORMAL, None),
+                    create_btn(UiAction::OwnPatrolSpanDelta(0.5), " + ", COLOR_NORMAL, None),
+                    (OwnPatrolText::Span, Text::new(" 3.0m"), font_spec(11.0),
+                        TextColor(Color::srgb(0.9, 0.8, 0.3))),
+                ],
             ),
 
             // Variable Speed & Swing Tuning Card
@@ -596,6 +627,7 @@ pub fn apply_ui_action(
         UiAction::ResetBenchmark => {
             benchmark.reset(stats);
         }
+        UiAction::ToggleOwnPatrol | UiAction::OwnPatrolSpeedDelta(_) | UiAction::OwnPatrolSpanDelta(_) => {}
     }
 }
 
@@ -607,6 +639,7 @@ pub fn on_ui_button_click(
     mut benchmark: ResMut<BenchmarkState>,
     mut stats: ResMut<ProjectileStatistics>,
     mut patrol_state: ResMut<PatrolState>,
+    mut own_patrol: ResMut<OwnPatrol>,
     mut patrol_label: Query<&mut Text, With<PatrolLabel>>,
 ) {
     if click.button != PointerButton::Primary {
@@ -615,6 +648,18 @@ pub fn on_ui_button_click(
     let Ok(action) = action_query.get(click.entity) else {
         return;
     };
+    match *action {
+        UiAction::ToggleOwnPatrol => { own_patrol.toggle(); return; }
+        UiAction::OwnPatrolSpeedDelta(delta) => {
+            own_patrol.speed_mps = (own_patrol.speed_mps + delta).clamp(0.1, 4.0);
+            return;
+        }
+        UiAction::OwnPatrolSpanDelta(delta) => {
+            own_patrol.span_m = (own_patrol.span_m + delta).clamp(0.5, 10.0);
+            return;
+        }
+        _ => {}
+    }
     apply_ui_action(
         *action,
         &mut ui_state,
@@ -624,6 +669,9 @@ pub fn on_ui_button_click(
         &mut patrol_state,
         &mut patrol_label,
     );
+    if config.pending_reposition || config.pending_map_clamp {
+        own_patrol.stop();
+    }
 }
 
 pub fn on_ui_pointer_over(
@@ -648,6 +696,7 @@ pub fn update_ui_visuals(
     ui_state: Res<TestingUiState>,
     config: Res<TargetKinematicsConfig>,
     benchmark: Res<BenchmarkState>,
+    own_patrol: Res<OwnPatrol>,
     stats: Res<ProjectileStatistics>,
     mut drawer_query: Query<&mut Visibility, (With<DrawerRoot>, Without<CollapsedPill>)>,
     mut pill_query: Query<&mut Visibility, (With<CollapsedPill>, Without<DrawerRoot>)>,
@@ -664,6 +713,7 @@ pub fn update_ui_visuals(
         Option<&BenchmarkStatusText>,
         Option<&BenchmarkSessionText>,
         Option<&BenchmarkLifetimeText>,
+        Option<&OwnPatrolText>,
     )>,
     mut action_buttons: Query<(
         &UiAction,
@@ -702,9 +752,16 @@ pub fn update_ui_visuals(
         is_status,
         is_session,
         is_lifetime,
+        own_text,
     ) in &mut text_query
     {
-        if is_dist.is_some() {
+        if let Some(kind) = own_text {
+            **text = match kind {
+                OwnPatrolText::Speed => format!(" {} {:.1}m/s",
+                    if own_patrol.active() { "ON" } else { "OFF" }, own_patrol.speed_mps),
+                OwnPatrolText::Span => format!(" {:.1}m", own_patrol.span_m),
+            };
+        } else if is_dist.is_some() {
             **text = format!(" [Cur: {:.1}m]", config.distance);
         } else if is_speed.is_some() {
             let dir_str = if config.clockwise { "CW" } else { "CCW" };
@@ -769,6 +826,7 @@ pub fn update_ui_visuals(
             UiAction::SetRotation(r) => *r == config.rotation_mode,
             UiAction::SetTranslation(t) => *t == config.translation_mode,
             UiAction::ToggleHarmonicReverse => config.harmonic_periodic_reverse,
+            UiAction::ToggleOwnPatrol => own_patrol.active(),
             UiAction::StartBenchmark(dur) => {
                 benchmark.running && (*dur - benchmark.target_duration).abs() < 0.1
             }

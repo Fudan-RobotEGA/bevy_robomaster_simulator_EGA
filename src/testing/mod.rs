@@ -2,6 +2,7 @@ pub mod benchmark;
 pub mod cli;
 pub mod flat_arena;
 pub mod kinematics;
+pub mod own_patrol;
 pub mod ui;
 
 use bevy::prelude::*;
@@ -24,6 +25,7 @@ impl Plugin for TestingPlugin {
     fn build(&self, app: &mut App) {
         let (config, ui_state, benchmark) = self.cli.build_testing_resources();
         app.insert_resource(config)
+            .init_resource::<own_patrol::OwnPatrol>()
             .insert_resource(benchmark)
             .insert_resource(ui_state)
             .add_plugins(FlatArenaPlugin)

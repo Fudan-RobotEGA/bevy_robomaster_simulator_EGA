@@ -2,12 +2,13 @@ use bevy::prelude::*;
 use std::sync::atomic::Ordering;
 
 use crate::components::{
-    ActiveSlapper, Controlled, Infantry, InfantryChassis, InfantryGimbal, SlapperInfantry,
+    ActiveSlapper, CameraMode, Controlled, FollowingType, Infantry, InfantryChassis, InfantryGimbal, SlapperInfantry,
     SubscribeAutoAim,
 };
 use crate::config::SimulationConfig;
 use crate::robomaster::vehicle::movement::VehicleDynamic;
 use crate::systems::ControllerState;
+use crate::testing::own_patrol::OwnPatrol;
 use avian3d::prelude::*;
 
 const CHASSIS_ROTATION_STOP_EPSILON: f32 = 1e-3;
@@ -59,13 +60,15 @@ pub fn vehicle_controls(
     time: Res<Time>,
     controller: Res<ControllerState>,
     config: Res<SimulationConfig>,
-    infantry: Single<(Forces, &Mass, &mut VehicleDynamic), (With<Infantry>, With<Controlled>)>,
+    mode: Res<CameraMode>,
+    mut patrol: ResMut<OwnPatrol>,
+    infantry: Single<(Entity, &Position, Forces, &Mass, &mut VehicleDynamic), (With<Infantry>, With<Controlled>)>,
     gimbal: Single<
         (&GlobalTransform, &InfantryGimbal),
         (With<Controlled>, Without<InfantryChassis>),
     >,
     chassis: Single<
-        (&mut Transform, &mut InfantryChassis),
+        (&mut Transform, &GlobalTransform, &mut InfantryChassis),
         (
             With<Controlled>,
             Without<InfantryGimbal>,
@@ -74,23 +77,30 @@ pub fn vehicle_controls(
         ),
     >,
 ) {
+    if mode.0 == FollowingType::Free {
+        patrol.stop();
+        return;
+    }
     let controller = controller.controlled;
     let input = controller.movement;
     let boost = controller.boost_multiplier();
 
-    let (mut forces, &Mass(mass), mut dynamic) = infantry.into_inner();
+    let (entity, position, mut forces, &Mass(mass), mut dynamic) = infantry.into_inner();
+    let (mut chassis_transform, chassis_world, mut chassis_data) = chassis.into_inner();
 
     let dt = time.delta_secs();
-    dynamic.linear(
-        &mut forces,
-        mass,
-        gimbal.into_inner().0,
-        input,
-        time.delta_secs(),
-        boost,
-    );
-
-    let (mut chassis_transform, mut chassis_data) = chassis.into_inner();
+    if input.length_squared() > 0.0025 {
+        patrol.stop();
+    }
+    if let Some(request) = patrol.velocity(
+        entity, position.0, *chassis_world.right(), dynamic.max_speed, dynamic.linear_acceleration,
+    ) {
+        let current = forces.linear_velocity().with_y(0.0);
+        let change = (request - current).clamp_length_max(dynamic.linear_acceleration * dt);
+        forces.apply_linear_impulse(change * mass);
+    } else {
+        dynamic.linear(&mut forces, mass, gimbal.into_inner().0, input, dt, boost);
+    }
     update_chassis_rotation(
         &mut chassis_transform,
         &mut chassis_data,
