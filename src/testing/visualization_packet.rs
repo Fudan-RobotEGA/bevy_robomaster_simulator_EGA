@@ -28,7 +28,6 @@ pub struct Packet {
     pub angles: [Option<f32>; 6],
     pub horizon: Vec<[f32; 4]>,
     pub overlays: Vec<Overlay>,
-    pub rgb: Vec<u8>,
 }
 
 impl Packet {
@@ -88,7 +87,7 @@ impl Packet {
         Some(Self {
             session, sequence, frame, capture_ns: u64_at(48), plan_ns: u64_at(56), width, height,
             detection_count: u32_at(92), branch, tracker_state, control, fire: flags & 4 != 0,
-            angles, horizon, overlays, rgb: bytes[image_offset..total].to_vec(),
+            angles, horizon, overlays,
         })
     }
 }

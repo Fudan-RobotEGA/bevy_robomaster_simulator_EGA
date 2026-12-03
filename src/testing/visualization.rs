@@ -8,6 +8,8 @@ use bevy::picking::prelude::{Pickable, PointerButton};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
+use crate::capture::PreviewImageNode;
+
 use super::ui::DrawerRoot;
 use super::visualization_packet::{CHANNEL_NAME, Packet, poll};
 
@@ -68,9 +70,9 @@ struct Panel;
 #[derive(Component)]
 enum Caption { Status, Legend, Axis(usize) }
 #[derive(Resource)]
-struct Textures { preview: Handle<Image>, plots: [Handle<Image>; 2] }
+struct Textures { overlay: Handle<Image>, plots: [Handle<Image>; 2] }
 #[derive(Component)]
-struct Preview;
+struct MainViewOverlay;
 
 fn button(label: &str, action: VisualButton) -> impl Bundle {
     (
@@ -81,12 +83,34 @@ fn button(label: &str, action: VisualButton) -> impl Bundle {
     )
 }
 
-fn setup(mut commands: Commands, drawer: Query<Entity, With<DrawerRoot>>, mut images: ResMut<Assets<Image>>) {
+fn setup(
+    mut commands: Commands,
+    drawer: Query<Entity, With<DrawerRoot>>,
+    main_preview: Query<Entity, With<PreviewImageNode>>,
+    mut images: ResMut<Assets<Image>>,
+) {
     let Ok(drawer) = drawer.single() else { return; };
     let toggle = commands.spawn(button("Tracker / Planner", VisualButton::Toggle)).id();
     commands.entity(drawer).insert_children(1, &[toggle]);
-    let preview = images.add(make_texture(1, 1, BACKGROUND.to_vec()));
+    let overlay = images.add(make_texture(1, 1, vec![0; 4]));
     let plots = std::array::from_fn(|_| images.add(make_texture(1, 1, BACKGROUND.to_vec())));
+    if let Ok(main_preview) = main_preview.single() {
+        // Use the same rectangle and scaling as the live capture preview.
+        commands.entity(main_preview).with_child((
+            MainViewOverlay,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                display: Display::None,
+                ..default()
+            },
+            ImageNode::new(overlay.clone()),
+            Pickable::IGNORE,
+        ));
+    }
     commands.spawn((
         Panel,
         Node {
@@ -101,7 +125,6 @@ fn setup(mut commands: Commands, drawer: Query<Entity, With<DrawerRoot>>, mut im
         children![
             (Text::new("Tracker / Planner"), TextFont::from_font_size(14.0), TextColor(Color::WHITE)),
             (Text::new("Waiting for telemetry"), Caption::Status, TextFont::from_font_size(11.0)),
-            (Preview, ImageNode::new(preview.clone()), Node { width: Val::Percent(100.0), aspect_ratio: Some(4.0 / 3.0), ..default() }),
             button("History / MPC", VisualButton::Mode),
             (Text::new(""), Caption::Legend, TextFont::from_font_size(11.0)),
             (Text::new(""), Caption::Axis(0), TextFont::from_font_size(11.0)),
@@ -110,7 +133,7 @@ fn setup(mut commands: Commands, drawer: Query<Entity, With<DrawerRoot>>, mut im
             (ImageNode::new(plots[1].clone()), Node { width: Val::Percent(100.0), height: Val::Px(77.0), ..default() }),
         ],
     ));
-    commands.insert_resource(Textures { preview, plots });
+    commands.insert_resource(Textures { overlay, plots });
 }
 
 fn poll_sidecar(mut view: ResMut<View>) {
@@ -157,9 +180,9 @@ fn handle_buttons(event: On<PointerClick>, buttons: Query<&VisualButton>, mut vi
 
 fn show(
     mut view: ResMut<View>, textures: Option<Res<Textures>>, mut images: ResMut<Assets<Image>>,
-    mut buttons: Query<(&VisualButton, &mut Node), (Without<Panel>, Without<Preview>)>,
-    mut panel: Query<&mut Node, (With<Panel>, Without<VisualButton>, Without<Preview>)>,
-    mut preview: Query<&mut Node, (With<Preview>, Without<VisualButton>, Without<Panel>)>,
+    mut buttons: Query<(&VisualButton, &mut Node), (Without<Panel>, Without<MainViewOverlay>)>,
+    mut panel: Query<&mut Node, (With<Panel>, Without<VisualButton>, Without<MainViewOverlay>)>,
+    mut overlay: Query<&mut Node, (With<MainViewOverlay>, Without<VisualButton>, Without<Panel>)>,
     mut captions: Query<(&Caption, &mut Text)>,
 ) {
     let Some(textures) = textures else { return; };
@@ -173,12 +196,19 @@ fn show(
     if let Ok(mut node) = panel.single_mut() {
         node.display = if view.open { Display::Flex } else { Display::None };
     }
+    if let Ok(mut node) = overlay.single_mut() {
+        let packet = view.packet.as_ref().filter(|packet| view.open && !packet.overlays.is_empty());
+        node.display = if let Some(packet) = packet {
+            if let Some(mut image) = images.get_mut(&textures.overlay) {
+                *image = draw_overlay(packet);
+            }
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
     if !view.open { return; }
     let (status, legend, labels) = if let Some(packet) = &view.packet {
-        if let Ok(mut node) = preview.single_mut() {
-            node.aspect_ratio = Some(packet.width as f32 / packet.height as f32);
-        }
-        if let Some(mut image) = images.get_mut(&textures.preview) { *image = draw_preview(packet); }
         let labels: [String; 2] = std::array::from_fn(|axis| {
             let (texture, bounds) = draw_plot(&view, axis);
             if let Some(mut image) = images.get_mut(&textures.plots[axis]) { *image = texture; }
@@ -195,7 +225,7 @@ fn show(
             else { "History 5 s   Blue feedback   Yellow reference   Pink output" };
         (status, legend, labels)
     } else {
-        for handle in [&textures.preview, &textures.plots[0], &textures.plots[1]] {
+        for handle in &textures.plots {
             if let Some(mut image) = images.get_mut(handle) { *image = make_texture(1, 1, BACKGROUND.to_vec()); }
         }
         ("Telemetry disconnected".to_string(), "", ["Yaw (deg)".to_string(), "Pitch (deg)".to_string()])
@@ -233,9 +263,12 @@ impl Canvas {
     fn image(self) -> Image { make_texture(self.width, self.height, self.pixels) }
 }
 
-fn draw_preview(packet: &Packet) -> Image {
-    let pixels = packet.rgb.chunks_exact(3).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255]).collect();
-    let mut canvas = Canvas { width: packet.width, height: packet.height, pixels };
+fn draw_overlay(packet: &Packet) -> Image {
+    let mut canvas = Canvas {
+        width: packet.width,
+        height: packet.height,
+        pixels: vec![0; (packet.width * packet.height * 4) as usize],
+    };
     for overlay in &packet.overlays {
         let color = match overlay.kind {
             1 => [80, 208, 255, 255], 2 => [116, 240, 147, 255],
