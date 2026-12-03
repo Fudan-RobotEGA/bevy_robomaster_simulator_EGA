@@ -16,7 +16,7 @@ default-run = "daedalus"
 
 [features]
 ros2 = ["dep:r2r"]
-talos = ["dep:talos-ipc"]
+talos = ["dep:talos-ipc", "dep:memmap2"]
 ffmpeg = ["dep:ffmpeg-next"]
 default = ["talos"]
 
@@ -27,6 +27,7 @@ bevy-inspector-egui = { workspace = true }
 rand = "0.10"
 r2r = { version = "0", optional = true }
 talos-ipc = { path = "crates/talos-ipc", optional = true }
+memmap2 = { workspace = true, optional = true }
 crossbeam-channel = "0"
 image = "0"
 egui = "0.36"

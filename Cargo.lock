@@ -3033,6 +3033,7 @@ dependencies = [
  "ffmpeg-next",
  "futures",
  "image",
+ "memmap2",
  "notify",
  "r2r",
  "rand 0.10.1",
