@@ -10,8 +10,8 @@ pub struct PatrolPlugin;
 impl Plugin for PatrolPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PatrolState>()
-            .add_systems(Startup, spawn_button)
-            .add_systems(FixedUpdate, move_robot);
+            .add_systems(Startup, spawn_button.run_if(crate::testing::baseline_inactive))
+            .add_systems(FixedUpdate, move_robot.run_if(crate::testing::baseline_inactive));
     }
 }
 

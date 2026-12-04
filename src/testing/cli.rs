@@ -1,4 +1,6 @@
 use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+use crate::testing::baseline_motion::Profile;
 
 use crate::testing::benchmark::BenchmarkState;
 use crate::testing::kinematics::{
@@ -195,6 +197,22 @@ pub struct SimulatorCli {
     /// 场景就绪后自动开启定时精度评测 (秒, > 0)
     #[arg(long = "benchmark", value_parser = validate_positive)]
     pub benchmark: Option<f32>,
+
+    /// Fixed-observer four-plate EKF baseline in the flat arena (Talos capture).
+    #[arg(long, value_enum, requires = "truth_dir")]
+    pub baseline: Option<Profile>,
+
+    /// New directory for the EKF baseline truth and frame index.
+    #[arg(long, requires = "baseline")]
+    pub truth_dir: Option<PathBuf>,
+
+    /// Deterministic seed for the independent translation and rotation schedules.
+    #[arg(long, default_value_t = 1)]
+    pub baseline_seed: u64,
+
+    /// Simulation seconds for the baseline, starting when the robots are ready.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=600))]
+    pub baseline_seconds: u32,
 }
 
 impl SimulatorCli {
@@ -358,8 +376,15 @@ impl SimulatorCli {
             config.pending_map_clamp = true;
         }
 
+        if self.baseline.is_some() {
+            config.selected_map = MapSelection::FlatArena;
+            config.distance = 5.0;
+            config.pending_reposition = true;
+            config.pending_map_clamp = true;
+        }
+
         let ui_state = TestingUiState {
-            drawer_open: !self.hide_ui,
+            drawer_open: !self.hide_ui && self.baseline.is_none(),
         };
 
         let mut benchmark = BenchmarkState::default();

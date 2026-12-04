@@ -8,3 +8,5 @@ mod ground_truth;
 mod plugin;
 
 pub use plugin::TalosPlugin;
+
+pub(crate) use plugin::{to_ros_quat, to_ros_translation};

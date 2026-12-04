@@ -251,6 +251,10 @@ async fn load_map(w: &AsyncWorld, assets: SceneAssets) -> SceneResult<LoadedMap>
 
 impl LoadedMap {
     async fn spawn_robots(self, w: &AsyncWorld) -> SceneResult<()> {
+        let baseline = !w.run(
+            |_: In<()>, mode: Option<Res<crate::testing::BaselineMode>>| mode.is_none(),
+            (),
+        ).await;
         // Robots last, so they can never become dynamic over an empty world.
         let player = w
             .spawn(
@@ -269,7 +273,7 @@ impl LoadedMap {
                 WorldAssetRoot(self.robots.infantry.clone()),
                 (
                     // Center the X-axis patrol lane in front of the player's camera.
-                    Transform::from_xyz(0.0, 1.0, -6.0),
+                    Transform::from_xyz(0.0, 1.0, if baseline { -5.0 } else { -6.0 }),
                     Infantry::new(Team::Blue, INFANTRY_THREE_CONFIG),
                     SlapperInfantry,
                     crate::systems::patrol::PatrolRobot,
@@ -278,6 +282,9 @@ impl LoadedMap {
             .await?;
         w.run(setup_vehicle, slapper).await;
 
+        if baseline {
+            return Ok(());
+        }
         let hero = w
             .spawn(
                 WorldAssetRoot(self.robots.hero),

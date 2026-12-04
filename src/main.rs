@@ -120,6 +120,18 @@ pub(crate) fn use_talos_local_capture() -> bool {
 
 fn main() {
     let cli = crate::testing::SimulatorCli::parse();
+    if cli.baseline.is_some() {
+        #[cfg(not(feature = "talos"))]
+        {
+            eprintln!("--baseline requires the talos Cargo feature");
+            std::process::exit(2);
+        }
+        #[cfg(all(feature = "talos", feature = "ros2"))]
+        if !use_talos_local_capture() {
+            eprintln!("--baseline requires DAEDALUS_TALOS_LOCAL=1 in a ROS2 build");
+            std::process::exit(2);
+        }
+    }
     let config = SimulationConfig::default();
     let present_mode = present_mode_from_config(&config.window.present_mode).unwrap_or_else(|| {
         warn!(
@@ -210,7 +222,8 @@ fn main() {
                     remote_gimbal_controls,
                 )
                     .chain()
-                    .in_set(GameplaySystems::Input),
+                    .in_set(GameplaySystems::Input)
+                    .run_if(crate::testing::baseline_inactive),
                 // GameLogic phase
                 (change_appearance, update_help_text).in_set(GameplaySystems::GameLogic),
                 // Camera phase
@@ -291,5 +304,8 @@ fn main() {
         }
     }
 
-    app.run();
+    let exit = app.run();
+    if let AppExit::Error(code) = exit {
+        std::process::exit(i32::from(code.get()));
+    }
 }

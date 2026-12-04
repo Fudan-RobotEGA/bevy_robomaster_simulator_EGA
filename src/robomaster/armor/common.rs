@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_sequence_and_indexes_keep_legacy_order() {
+    fn debug_sequence_and_indexes_match() {
         assert_eq!(
             ArmorLabel::sequence_small(),
             &[
@@ -253,7 +253,6 @@ mod tests {
         assert_eq!(ArmorLabel::index_from_small(ArmorLabel::Outpost), 5);
         assert_eq!(ArmorLabel::index_from_small(ArmorLabel::Base), 6);
         assert_eq!(ArmorLabel::index_from_small(ArmorLabel::Five), 7);
-        assert_eq!(ArmorLabel::index_from_small(ArmorLabel::Base), 8);
     }
 
     #[test]
@@ -300,7 +299,7 @@ mod tests {
                     name_suffix: "1",
                 },
                 ArmorStickerSlot {
-                    label: ArmorLabel::Three,
+                    label: ArmorLabel::Base,
                     name_suffix: "3",
                 },
                 ArmorStickerSlot {

@@ -1,3 +1,6 @@
+mod baseline_motion;
+#[cfg(feature = "talos")]
+pub(crate) mod baseline_recording;
 pub mod benchmark;
 pub mod cli;
 pub mod flat_arena;
@@ -14,6 +17,13 @@ use bevy::prelude::*;
 pub use cli::SimulatorCli;
 pub use flat_arena::FlatArenaPlugin;
 
+#[derive(Resource)]
+pub(crate) struct BaselineMode;
+
+pub(crate) fn baseline_inactive(mode: Option<Res<BaselineMode>>) -> bool {
+    mode.is_none()
+}
+
 #[derive(Default)]
 pub struct TestingPlugin {
     pub cli: SimulatorCli,
@@ -29,13 +39,18 @@ impl Plugin for TestingPlugin {
     fn build(&self, app: &mut App) {
         #[cfg(feature = "talos")]
         app.add_plugins(visualization::VisualizationPlugin);
+        #[cfg(feature = "talos")]
+        if let Some(run) = baseline_recording::BaselineRun::from_cli(&self.cli) {
+            app.insert_resource(BaselineMode);
+            baseline_recording::install(app, run);
+        }
         let (config, ui_state, benchmark) = self.cli.build_testing_resources();
         app.insert_resource(config)
             .init_resource::<own_patrol::OwnPatrol>()
             .insert_resource(benchmark)
             .insert_resource(ui_state)
             .add_plugins(FlatArenaPlugin)
-            .add_systems(Startup, ui::setup_testing_ui)
+            .add_systems(Startup, ui::setup_testing_ui.run_if(baseline_inactive))
             .add_observer(ui::on_ui_button_click)
             .add_observer(ui::on_ui_pointer_over)
             .add_observer(ui::on_ui_pointer_out)
@@ -44,8 +59,8 @@ impl Plugin for TestingPlugin {
                 (
                     flat_arena::sync_arena_state,
                     ApplyDeferred,
-                    kinematics::probe_arena_floor_heights,
-                    kinematics::apply_target_kinematics,
+                    kinematics::probe_arena_floor_heights.run_if(baseline_inactive),
+                    kinematics::apply_target_kinematics.run_if(baseline_inactive),
                 )
                     .chain(),
             )

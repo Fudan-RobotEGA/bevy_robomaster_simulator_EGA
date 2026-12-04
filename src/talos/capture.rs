@@ -9,6 +9,7 @@ use crate::capture::{
 use crate::components::{Controlled, InfantryGimbal, InfantryLaunchOffset, SubscribeAutoAim};
 use crate::systems::{ChassisObservationFrame, GameplaySystems};
 use crate::talos::plugin::{to_ros_quat, to_ros_translation};
+use crate::testing::baseline_recording::{BaselineRun, FrameSnapshot};
 use bevy::ecs::world::DeferredWorld;
 use bevy::prelude::*;
 use bevy::render::{Extract, ExtractSchedule, RenderApp, RenderSystems};
@@ -38,6 +39,7 @@ pub struct ExtractedPoseData {
     pub timestamp_ns: u64,
     pose: Option<CapturedPoseData>,
     pub valid: bool,
+    baseline: Option<FrameSnapshot>,
 }
 
 /// Pose data captured at frame snapshot time
@@ -61,6 +63,7 @@ struct TalosSnapshotSync {
     frame_seq: u64,
     timestamp_ns: u64,
     pose: CapturedPoseData,
+    baseline: Option<FrameSnapshot>,
 }
 
 impl SnapshotSync for TalosSnapshotSync {
@@ -76,6 +79,7 @@ impl SnapshotSync for TalosSnapshotSync {
             frame_seq: self.frame_seq,
             timestamp_ns: self.timestamp_ns,
             pose: self.pose,
+            baseline: self.baseline,
         })
     }
 }
@@ -85,6 +89,7 @@ struct TalosSnapshot {
     frame_seq: u64,
     timestamp_ns: u64,
     pose: CapturedPoseData,
+    baseline: Option<FrameSnapshot>,
 }
 
 impl SnapshotAsync for TalosSnapshot {
@@ -126,6 +131,11 @@ impl SnapshotAsync for TalosSnapshot {
                     publish_pose_data(publisher, self.frame_seq, self.timestamp_ns, &self.pose);
                 },
             );
+            if published {
+                if let Some(snapshot) = self.baseline.take() {
+                    snapshot.publish(self.frame_seq, self.timestamp_ns);
+                }
+            }
             trace!(
                 target: "talos_capture_metrics",
                 seq = self.frame_seq,
@@ -158,6 +168,7 @@ impl GpuCaptureHandler for TalosSnapshotCreator {
             frame_seq: extracted.frame_seq,
             timestamp_ns: extracted.timestamp_ns,
             pose,
+            baseline: extracted.baseline.clone(),
         }))
     }
 }
@@ -255,7 +266,9 @@ fn extract_pose_data(
         Query<(&GlobalTransform, &Transform), (With<InfantryLaunchOffset>, With<Controlled>)>,
     >,
     chassis_obs: Extract<Res<ChassisObservationFrame>>,
+    baseline: Extract<Option<Res<BaselineRun>>>,
 ) {
+    pose_data.baseline = None;
     pose_data.frame_seq = frame_stamp.frame_seq;
     pose_data.timestamp_ns = frame_stamp.timestamp_ns;
 
@@ -275,6 +288,13 @@ fn extract_pose_data(
         return;
     };
 
+    pose_data.baseline = baseline
+        .as_ref()
+        .and_then(|run| run.snapshot(cam_transform, gimbal_transform));
+    if baseline.is_some() && pose_data.baseline.is_none() {
+        pose_data.valid = false;
+        return;
+    }
     pose_data.pose = Some(captured_pose_data(
         cam_transform,
         gimbal_transform,

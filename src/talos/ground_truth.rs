@@ -1,10 +1,9 @@
-use crate::components::{Controlled, Infantry};
+use crate::components::{Controlled, Infantry, InfantryChassis};
 use crate::robomaster::prelude::{
     Activation, MechanismState, PowerRune, PowerRuneMechanism, PowerRuneRotation, RuneMode, Team,
 };
 use crate::talos::capture::{TalosCaptureContext, TalosFrameStamp};
 use crate::talos::plugin::M_ALIGN_MAT3;
-use avian3d::prelude::AngularVelocity;
 use bevy::prelude::*;
 use talos_ipc::*;
 
@@ -44,28 +43,13 @@ fn rune_mode_to_u8(m: &RuneMode) -> u8 {
     }
 }
 
-/// Compute yaw in the ROS reference frame from a Bevy GlobalTransform.
-///
-/// The alignment matrix maps Bevy (Y-up) → ROS (Z-up).
-/// We convert the rotation quaternion through the alignment to extract the Z-up yaw.
-fn ros_yaw(global_tf: &GlobalTransform) -> f32 {
-    let align_quat = Quat::from_mat3(&M_ALIGN_MAT3);
-    let ros_rot = align_quat * global_tf.rotation() * align_quat.inverse();
-    let (_, _, yaw) = ros_rot.to_euler(EulerRot::ZYX);
-    yaw
-}
-
 pub fn publish_ground_truth_system(
     context: Option<Res<TalosCaptureContext>>,
     frame_stamp: Res<TalosFrameStamp>,
-    infantry_query: Query<
-        (&GlobalTransform, Option<&AngularVelocity>, &Infantry),
-        Without<Controlled>,
-    >,
-    controlled_query: Query<
-        (&GlobalTransform, Option<&AngularVelocity>, &Infantry),
-        With<Controlled>,
-    >,
+    infantry_query: Query<(Entity, &GlobalTransform, &Infantry), Without<Controlled>>,
+    controlled_query: Query<(Entity, &GlobalTransform, &Infantry), With<Controlled>>,
+    children: Query<&Children>,
+    chassis_query: Query<(&GlobalTransform, &InfantryChassis)>,
     rune_query: Query<(
         &GlobalTransform,
         &Transform,
@@ -85,22 +69,19 @@ pub fn publish_ground_truth_system(
     batch.frame_seq = frame_seq;
     batch.timestamp_ns = timestamp_ns;
 
-    // Collect robot ground truth from all infantry robots
-    let all_robots = infantry_query.iter().chain(controlled_query.iter());
-
-    for (global_tf, ang_vel, infantry) in all_robots {
+    for (entity, global_tf, infantry) in infantry_query.iter().chain(controlled_query.iter()) {
+        let Some((chassis_tf, chassis)) = children
+            .iter_descendants(entity)
+            .find_map(|child| chassis_query.get(child).ok())
+        else {
+            continue;
+        };
         let pos_ros = to_ros_vec3(global_tf.translation());
+        let forward = to_ros_vec3(chassis_tf.rotation() * Vec3::NEG_Z);
+        let yaw = forward.y.atan2(forward.x);
+        let vyaw = to_ros_vec3(Vec3::Y * chassis.yaw_velocity).z;
         let team = &infantry.team;
         let config = infantry.config;
-
-        let vyaw = ang_vel
-            .map(|av| {
-                let ros_ang = to_ros_vec3(av.0);
-                ros_ang.z
-            })
-            .unwrap_or(0.0);
-
-        let yaw = ros_yaw(global_tf);
 
         if (batch.target_count as usize) < GROUND_TRUTH_MAX_TARGETS {
             let idx = batch.target_count as usize;
