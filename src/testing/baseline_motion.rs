@@ -17,6 +17,12 @@ pub enum Profile {
     Translation,
     Rotation,
     Combined,
+    LinearMulti,
+    SpinMulti,
+    PeriodicSpin,
+    StartStopReversal,
+    #[serde(rename = "combined")]
+    CombinedLong,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -95,16 +101,38 @@ fn segments<T>(
 
 impl MotionPlan {
     pub fn new(profile: Profile, seed: u64, steps: u32, step_s: f64) -> Self {
-        let translation = matches!(profile, Profile::Translation | Profile::Combined);
+        let translation = matches!(profile, Profile::Translation | Profile::Combined | Profile::CombinedLong);
+        let reversal = profile == Profile::StartStopReversal;
+        let periodic = matches!(profile, Profile::PeriodicSpin | Profile::CombinedLong);
         let rotation = matches!(profile, Profile::Rotation | Profile::Combined);
         Self {
             translation: segments(
                 seed,
                 steps,
                 step_s,
-                translation.then_some((ticks(0.65, step_s), ticks(1.35, step_s))),
+                if reversal {
+                    Some((ticks(0.55, step_s), ticks(0.95, step_s)))
+                } else {
+                    translation.then_some((ticks(0.65, step_s), ticks(1.35, step_s)))
+                },
                 |index, rng| {
-                    let (kind, speed, heading, turn) = if translation {
+                    let (kind, speed, heading, turn) = if reversal {
+                        let direction = if seed % 2 == 0 { 0.35 } else { -0.35 };
+                        match index % 6 {
+                            0 => ("start", 2.4, direction, 0.0),
+                            1 => ("reverse", 2.4, direction + PI, 0.0),
+                            2 => ("stop", 0.0, 0.0, 0.0),
+                            3 => ("start", 2.4, direction + PI, 0.0),
+                            4 => ("reverse", 2.4, direction, 0.0),
+                            _ => ("stop", 0.0, 0.0, 0.0),
+                        }
+                    } else if profile == Profile::LinearMulti {
+                        let (speed, heading) = [
+                            (0.6, FRAC_PI_2), (1.25, 0.0), (1.7, 0.36),
+                            (2.15, -FRAC_PI_2), (2.5, PI - 0.25), (3.0, PI),
+                        ][(seed % 6) as usize];
+                        ("constant_lane", speed, heading, 0.0)
+                    } else if translation {
                         let speed = rng.random_range(1.0..3.5);
                         match index % 5 {
                             0 => ("forward", speed, 0.0, 0.0),
@@ -130,7 +158,11 @@ impl MotionPlan {
                 seed ^ 0xa076_1d64_78bd_642f,
                 steps,
                 step_s,
-                rotation.then_some((ticks(0.95, step_s), ticks(1.75, step_s))),
+                if periodic {
+                    Some((ticks(10., step_s), ticks(10., step_s)))
+                } else {
+                    (rotation || reversal).then_some((ticks(0.95, step_s), ticks(1.75, step_s)))
+                },
                 |index, rng| {
                     let mut command = RotationCommand {
                         kind: "stationary",
@@ -140,7 +172,25 @@ impl MotionPlan {
                         sweep_hz_s: 0.0,
                         phase_rad: 0.0,
                     };
-                    if rotation {
+                    if periodic && index == 0 {
+                        const FREQUENCIES: [f32; 6] = [0.5, 0.7, 0.9, 1.1, 1.3, 1.5];
+                        let frequency = FREQUENCIES[(seed % 6) as usize];
+                        command.kind = "long_harmonic";
+                        command.base_rad_s = rng.random_range(3.0..5.5) * sign(rng);
+                        command.amplitude_rad_s = rng.random_range(1.5_f32..4.0).min(20.0 / (TAU * frequency));
+                        command.frequency_hz = frequency;
+                    } else if reversal {
+                        let direction = if index % 4 == 0 { 1. } else { -1. };
+                        if index % 4 != 2 {
+                            command.kind = if index % 4 == 1 { "reverse" } else { "start" };
+                            command.base_rad_s = 7. * direction;
+                        } else {
+                            command.kind = "stop";
+                        }
+                    } else if profile == Profile::SpinMulti {
+                        command.kind = "constant_spin";
+                        command.base_rad_s = [-2., 4., -6., 8., -10., 12.][(seed % 6) as usize];
+                    } else if rotation {
                         let direction = sign(rng);
                         match index % 5 {
                             0 => {
@@ -187,6 +237,17 @@ fn sign(rng: &mut StdRng) -> f32 {
     if rng.random::<bool>() { 1.0 } else { -1.0 }
 }
 
+/// Change lane direction inside the braking envelope, preserving the programmed speed.
+pub fn lane_velocity(position: Vec2, commanded: Vec2, direction: &mut f32) -> Vec2 {
+    let axis = commanded.normalize();
+    let center = Vec2::new(0., -5.);
+    let endpoint = (0.95 / axis.x.abs()).min(1.4 / axis.y.abs());
+    if (position - center).dot(axis) * *direction >= endpoint - 0.04 {
+        *direction = -*direction;
+    }
+    commanded * *direction
+}
+
 fn ticks(seconds: f64, step_s: f64) -> u32 {
     ((seconds / step_s).round() as u32).max(1)
 }
@@ -195,6 +256,16 @@ pub const PLANE_MIN: Vec2 = Vec2::new(-0.95, -6.4);
 pub const PLANE_MAX: Vec2 = Vec2::new(0.95, -3.6);
 
 pub fn smooth_velocity(position: Vec2, current: Vec2, desired: Vec2, dt: f32) -> Vec2 {
+    let gain = -(-dt / LAG_S).exp_m1();
+    bounded_velocity(position, current, (desired - current) * gain, dt)
+}
+
+/// The steady-data preset reaches the exact cruise rate within the same braking envelope.
+pub fn cruise_velocity(position: Vec2, current: Vec2, desired: Vec2, dt: f32) -> Vec2 {
+    bounded_velocity(position, current, desired - current, dt)
+}
+
+fn bounded_velocity(position: Vec2, current: Vec2, correction: Vec2, dt: f32) -> Vec2 {
     // Reserve equal braking authority on both axes. Bound speed by the distance
     // needed for this step and the subsequent stop, even after a command changes.
     let axis_accel = LINEAR_ACCEL_LIMIT * std::f32::consts::FRAC_1_SQRT_2;
@@ -205,9 +276,8 @@ pub fn smooth_velocity(position: Vec2, current: Vec2, desired: Vec2, dt: f32) ->
     };
     let low = -safe_speed(position - PLANE_MIN);
     let high = safe_speed(PLANE_MAX - position);
-    let gain = -(-dt / LAG_S).exp_m1();
     let step = Vec2::splat(axis_accel * dt);
-    (current + ((desired - current) * gain).clamp(-step, step))
+    (current + correction.clamp(-step, step))
         .clamp(low, high)
         .clamp_length_max(3.5)
 }
@@ -221,6 +291,36 @@ pub fn smooth_rate(current: f32, desired: f32, dt: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage4_presets_cover_speed_bands_and_sustained_periods() {
+        let dt = 1.0 / 120.0;
+        for seed in 0..6 {
+            let linear = MotionPlan::new(Profile::LinearMulti, seed, 1440, dt);
+            let spin = MotionPlan::new(Profile::SpinMulti, seed, 1440, dt);
+            let periodic = MotionPlan::new(Profile::PeriodicSpin, seed, 1440, dt);
+            let command = linear.commands(0, dt as f32).0;
+            assert!((0.6..=3.001).contains(&command.length()));
+            let mut position = Vec2::new(0., -5.);
+            let mut velocity = Vec2::ZERO;
+            let mut direction = 1.;
+            let mut peak = 0_f32;
+            for _ in 0..1440 {
+                let goal = lane_velocity(position, Vec2::new(command.x, command.z), &mut direction);
+                velocity = cruise_velocity(position, velocity, goal, dt as f32);
+                peak = peak.max(velocity.length());
+                position += velocity * dt as f32;
+                assert!((position.cmpge(PLANE_MIN) & position.cmple(PLANE_MAX)).all());
+            }
+            assert!((peak - command.length()).abs() < 0.005);
+            assert!((2.0..=12.0).contains(&spin.commands(0, dt as f32).1.abs()));
+            let wave = &periodic.rotation[0];
+            assert_eq!(wave.end_tick, 1200);
+            assert!((5.0..=15.0).contains(&(10.0 * wave.command.frequency_hz)));
+            assert_eq!(wave.command.kind, "long_harmonic");
+            assert_eq!(periodic.rotation[1].command.kind, "stationary");
+        }
+    }
 
     #[test]
     fn seeded_schedules_are_independent_and_bounded() {

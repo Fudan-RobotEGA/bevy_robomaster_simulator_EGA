@@ -381,17 +381,26 @@ fn drive(
             run.linear_sign = -run.linear_sign;
         }
         Vec2::new(requested.x * run.linear_sign, 0.0)
+    } else if run.profile == Profile::LinearMulti {
+        baseline_motion::lane_velocity(p, Vec2::new(requested.x, requested.z), &mut run.linear_sign)
     } else {
         Vec2::new(requested.x, requested.z)
     };
-    let v = baseline_motion::smooth_velocity(p, v, desired, dt);
+    let v = if run.profile == Profile::LinearMulti {
+        baseline_motion::cruise_velocity(p, v, desired, dt)
+    } else {
+        baseline_motion::smooth_velocity(p, v, desired, dt)
+    };
     velocity.0 = Vec3::new(v.x, 0.0, v.y);
     for child in children.iter_descendants(entity) {
         if let Ok((mut tf, mut base)) = chassis.get_mut(child) {
             if run.tick == 0 {
                 base.yaw = INITIAL_YAW_RAD;
             }
-            let w = if run.profile == Profile::Spin {
+            let exact_rate = matches!(run.profile, Profile::Spin | Profile::SpinMulti) ||
+                (matches!(run.profile, Profile::PeriodicSpin | Profile::CombinedLong) &&
+                 f64::from(run.tick) * run.step_s < 10.);
+            let w = if exact_rate {
                 requested_rate
             } else {
                 baseline_motion::smooth_rate(base.yaw_velocity, requested_rate, dt)
