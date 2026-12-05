@@ -1,6 +1,7 @@
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 use crate::testing::baseline_motion::Profile;
+use crate::testing::domain_motion::{DistanceBand, Domain, Wave};
 
 use crate::testing::benchmark::BenchmarkState;
 use crate::testing::kinematics::{
@@ -213,9 +214,28 @@ pub struct SimulatorCli {
     /// Simulation seconds for the baseline, starting when the robots are ready.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=600))]
     pub baseline_seconds: u32,
+
+    /// Enable seeded domain randomization for offline Talos recording.
+    #[arg(long, value_enum, requires = "baseline")]
+    pub(crate) baseline_domain: Option<DistanceBand>,
+
+    /// Move the observation camera's simulated platform on a bounded lane.
+    #[arg(long, requires = "baseline_domain")]
+    pub(crate) baseline_mobile: bool,
+
+    /// Select the domain rotation waveform, including the held-out triangle.
+    #[arg(long, value_enum, requires = "baseline_domain")]
+    pub(crate) baseline_wave: Option<Wave>,
 }
 
 impl SimulatorCli {
+    pub(crate) fn baseline_domain(&self) -> Option<Domain> {
+        let wave = self.baseline_wave.or_else(|| {
+            matches!(self.baseline, Some(Profile::PeriodicSpin | Profile::CombinedLong)).then_some(Wave::Harmonic)
+        });
+        self.baseline_domain.map(|band| Domain::new(self.baseline_seed, band, self.baseline_mobile, wave))
+    }
+
     pub fn has_test_overrides(&self) -> bool {
         self.preset.is_some()
             || self.distance.is_some()
@@ -378,7 +398,7 @@ impl SimulatorCli {
 
         if self.baseline.is_some() {
             config.selected_map = MapSelection::FlatArena;
-            config.distance = 5.0;
+            config.distance = self.baseline_domain().map_or(5., |domain| domain.distance_m);
             config.pending_reposition = true;
             config.pending_map_clamp = true;
         }

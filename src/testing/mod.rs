@@ -1,4 +1,5 @@
 mod baseline_motion;
+mod domain_motion;
 #[cfg(feature = "talos")]
 pub(crate) mod baseline_recording;
 pub mod benchmark;

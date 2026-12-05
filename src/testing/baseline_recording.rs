@@ -10,11 +10,11 @@ use std::{
 };
 
 use crate::{
-    components::{Controlled, Infantry, InfantryChassis},
+    components::{Controlled, Infantry, InfantryChassis, InfantryGimbal, InfantryLaunchOffset},
     robomaster::prelude::ArmorRoot,
     systems::patrol::PatrolRobot,
     talos::{to_ros_quat, to_ros_translation},
-    testing::{baseline_motion::{self, MotionPlan, Profile}, cli::SimulatorCli},
+    testing::{baseline_motion::{self, MotionPlan, Profile}, cli::SimulatorCli, domain_motion::Domain},
 };
 
 // The real detector has intermittent observations when a plate faces the camera
@@ -152,6 +152,8 @@ struct Manifest {
     steps: u32,
     segments: MotionPlan,
     geometry: Geometry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<Domain>,
 }
 
 pub(crate) struct Recorder {
@@ -254,6 +256,7 @@ pub(crate) struct BaselineRun {
     recorder: Option<Arc<Recorder>>,
     last: Option<Sample>,
     linear_sign: f32,
+    domain: Option<Domain>,
 }
 
 impl BaselineRun {
@@ -271,6 +274,7 @@ impl BaselineRun {
             recorder: None,
             last: None,
             linear_sign: 1.0,
+            domain: cli.baseline_domain(),
         })
     }
 
@@ -337,9 +341,10 @@ fn initialize(
         let recorder = Recorder::start(run.directory.clone(), Manifest {
             run_id, seed: run.seed, motion_profile: run.profile,
             coordinate_system: "ROS map; Bevy (-z,-x,y), metres/radians; origin offset recorded as odom_xyz; z is the mean plate height",
-            fixed_step_s: step_s, initial_yaw_rad: INITIAL_YAW_RAD, steps,
+            fixed_step_s: step_s, initial_yaw_rad: run.domain.map_or(INITIAL_YAW_RAD, |d| d.yaw_rad), steps,
             segments: MotionPlan::new(run.profile, run.seed, steps, step_s),
             geometry,
+            domain: run.domain,
         })?;
         Ok((geometry, step_s, steps, recorder))
     };
@@ -348,6 +353,11 @@ fn initialize(
             // Use the same scene bodies and models with deterministic velocity integration.
             for body in [entity, observer_entity] {
                 commands.entity(body).insert((RigidBody::Kinematic, LinearVelocity::ZERO));
+            }
+            if let Some(domain) = run.domain {
+                let position = Vec3::new(observer_position.0.x, target_position.0.y,
+                    observer_position.0.z - domain.distance_m);
+                commands.entity(entity).insert(Position(position));
             }
             run.geometry = Some(geometry);
             run.step_s = step_s;
@@ -374,7 +384,8 @@ fn drive(
     let Ok((entity, position, mut velocity)) = target.single_mut() else { return };
     let dt = run.step_s as f32;
     let (requested, requested_rate) = plan.commands(run.tick, dt);
-    let p = Vec2::new(position.0.x, position.0.z);
+    let distance = run.domain.map_or(5., |d| d.distance_m);
+    let p = Vec2::new(position.0.x, position.0.z + distance - 5.);
     let v = Vec2::new(velocity.0.x, velocity.0.z);
     let desired = if run.profile == Profile::Linear {
         if p.x.abs() > 0.92 && p.x.signum() == run.linear_sign {
@@ -386,7 +397,10 @@ fn drive(
     } else {
         Vec2::new(requested.x, requested.z)
     };
-    let v = if run.profile == Profile::LinearMulti {
+    let v = if let Some(domain) = run.domain {
+        let desired = Vec2::new(domain.smooth(v.x, desired.x, dt), domain.smooth(v.y, desired.y, dt));
+        baseline_motion::cruise_velocity(p, v, desired, dt)
+    } else if run.profile == Profile::LinearMulti {
         baseline_motion::cruise_velocity(p, v, desired, dt)
     } else {
         baseline_motion::smooth_velocity(p, v, desired, dt)
@@ -395,12 +409,16 @@ fn drive(
     for child in children.iter_descendants(entity) {
         if let Ok((mut tf, mut base)) = chassis.get_mut(child) {
             if run.tick == 0 {
-                base.yaw = INITIAL_YAW_RAD;
+                base.yaw = run.domain.map_or(INITIAL_YAW_RAD, |d| d.yaw_rad);
             }
             let exact_rate = matches!(run.profile, Profile::Spin | Profile::SpinMulti) ||
                 (matches!(run.profile, Profile::PeriodicSpin | Profile::CombinedLong) &&
                  f64::from(run.tick) * run.step_s < 10.);
-            let w = if exact_rate {
+            let w = if let Some(domain) = run.domain {
+                let want = domain.rate(run.tick as f32 * dt).unwrap_or(requested_rate);
+                if run.profile == Profile::SpinMulti { want }
+                else { domain.smooth(base.yaw_velocity, want, dt) }
+            } else if exact_rate {
                 requested_rate
             } else {
                 baseline_motion::smooth_rate(base.yaw_velocity, requested_rate, dt)
@@ -412,6 +430,29 @@ fn drive(
         }
     }
     run.tick += 1;
+}
+
+fn domain_observer(
+    run: Res<BaselineRun>,
+    target: Query<&Position, (With<PatrolRobot>, Without<Controlled>)>,
+    observer: Query<(&Position, &Transform, &mut LinearVelocity), (With<Controlled>, With<Infantry>, Without<InfantryGimbal>)>,
+    gimbal: Query<&mut Transform, (With<Controlled>, With<InfantryGimbal>, Without<InfantryLaunchOffset>)>,
+    launch_mount: Query<&Transform, (With<Controlled>, With<InfantryLaunchOffset>, Without<InfantryGimbal>)>,
+) {
+    let Some(domain) = run.domain else { return };
+    if run.tick == 0 { return; }
+    let (mut observer, mut gimbal) = (observer, gimbal);
+    let (Ok(target), Ok((origin, root, mut velocity)), Ok(mut gimbal), Ok(mount)) =
+        (target.single(), observer.single_mut(), gimbal.single_mut(), launch_mount.single()) else { return };
+    let dt = run.step_s as f32;
+    let t = run.tick as f32 * dt;
+    velocity.0 = domain.observer_velocity(t);
+    let interest = target.0 + Vec3::new(0.12 * (1.1 * t + domain.phase_rad).sin(), 0.17, 0.);
+    let sight = Transform::from_translation(origin.0).looking_at(interest, Vec3::Y).rotation;
+    let optical_mount = mount.rotation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let desired = root.rotation.inverse() * sight * optical_mount.inverse();
+    let fraction = (2.0 * dt / gimbal.rotation.angle_between(desired).max(1e-6)).min(1.0);
+    gimbal.rotation = gimbal.rotation.slerp(desired, fraction);
 }
 
 fn record_fixed(
@@ -439,7 +480,7 @@ fn record_fixed(
 pub(crate) fn install(app: &mut App, run: BaselineRun) {
     app.insert_resource(run)
         .add_systems(Last, initialize)
-        .add_systems(FixedUpdate, drive)
+        .add_systems(FixedUpdate, (drive, domain_observer).chain())
         .add_systems(FixedPostUpdate, record_fixed.after(PhysicsSystems::Last));
 }
 
