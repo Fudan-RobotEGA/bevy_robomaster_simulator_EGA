@@ -4,10 +4,11 @@ use clap::ValueEnum;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde::Serialize;
 use std::f32::consts::TAU;
+use super::baseline_motion::Profile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DistanceBand { Near, Mid, Far, Extreme }
+pub(crate) enum DistanceBand { Near, Mid, Far, Extreme, ExtremeNear }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +18,7 @@ pub(crate) enum Wave {
     Trapezoid,
     BandlimitedRandom,
     AsymmetricTriangle,
+    PauseReverse,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -33,6 +35,12 @@ pub(crate) struct Domain {
     pub base_rad_s: f32,
     pub amplitude_rad_s: f32,
     modulation_seed: u64,
+    pub strafe_period_s: f32,
+    pub strafe_speed_m_s: f32,
+    pub arc_speed_m_s: f32,
+    pub arc_turn_rad_s: f32,
+    pub arc_reversal_s: f32,
+    pub lateral_heading_rad: f32,
 }
 
 impl Domain {
@@ -43,6 +51,7 @@ impl Domain {
             DistanceBand::Mid => 3.2..5.0,
             DistanceBand::Far => 5.0..6.8,
             DistanceBand::Extreme => 5.8..6.8,
+            DistanceBand::ExtremeNear => 1.6..2.0,
         };
         Self {
             band,
@@ -57,6 +66,12 @@ impl Domain {
             base_rad_s: rng.random_range(2.5..5.5) * if rng.random::<bool>() { 1. } else { -1. },
             amplitude_rad_s: rng.random_range(1.4..4.0),
             modulation_seed: rng.random(),
+            strafe_period_s: rng.random_range(0.6..1.8),
+            strafe_speed_m_s: rng.random_range(1.2..3.4),
+            arc_speed_m_s: rng.random_range(1.2..3.2),
+            arc_turn_rad_s: rng.random_range(0.5..1.8),
+            arc_reversal_s: rng.random_range(7.5..10.5),
+            lateral_heading_rad: rng.random_range(-0.36..0.36),
         }
     }
 
@@ -71,7 +86,7 @@ impl Domain {
             Wave::Harmonic => (TAU * cycle).sin(),
             Wave::Trapezoid => (6. * (0.5 - (2. * cycle - 1.).abs())).clamp(-1., 1.),
             Wave::AsymmetricTriangle => {
-                let peak = if self.modulation_seed & 1 == 0 { 0.22 } else { 0.78 };
+                let peak = if self.modulation_seed & 1 == 0 { 0.20 } else { 0.80 };
                 if cycle < peak { 2. * cycle / peak - 1. }
                 else { 1. - 2. * (cycle - peak) / (1. - peak) }
             }
@@ -84,8 +99,76 @@ impl Domain {
                 let smooth = cycle * cycle * (3. - 2. * cycle);
                 a + (b - a) * smooth
             }
+            Wave::PauseReverse => {
+                let half = (phase * 2.).floor();
+                let sub = (phase * 2.).fract();
+                let direction = if half % 2. == 0. { 1. } else { -1. };
+                return Some(direction * self.base_rad_s * ((sub - 0.2) * 4.).clamp(0., 1.)
+                            * ((1. - sub) * 5.).clamp(0., 1.));
+            }
         };
         Some(self.base_rad_s + self.amplitude_rad_s * envelope)
+    }
+
+    pub(crate) fn uses_strafe(self, profile: Profile) -> bool {
+        matches!(profile, Profile::PeriodicStrafe | Profile::AsymmetricStrafeSpin) ||
+            (matches!(profile, Profile::EvasiveCombined | Profile::ExtremeRangeCombined) &&
+             self.modulation_seed & 1 == 0)
+    }
+
+    pub(crate) fn maneuver(self, profile: Profile, t: f32) -> Option<Vec2> {
+        if self.uses_strafe(profile) {
+            let phase = t / self.strafe_period_s + self.phase_rad / TAU;
+            let cycle = phase.fract();
+            let demand = if profile == Profile::AsymmetricStrafeSpin {
+                let peak = if self.modulation_seed & 2 == 0 { 0.22 } else { 0.78 };
+                if cycle < peak { 2. * cycle / peak - 1. }
+                else { 1. - 2. * (cycle - peak) / (1. - peak) }
+            } else {
+                let wave = (TAU * cycle).sin();
+                if self.modulation_seed & 2 == 0 { wave } else { (1.8 * wave).clamp(-1., 1.) }
+            };
+            let (sin, cos) = self.lateral_heading_rad.sin_cos();
+            let startup = -(-t / self.accel_tau_s).exp_m1();
+            return Some(startup * self.strafe_speed_m_s * demand * Vec2::new(cos, sin));
+        }
+        if matches!(profile, Profile::OrbitArc | Profile::EvasiveCombined | Profile::ExtremeRangeCombined) {
+            let turn = (2. * self.arc_reversal_s - t).min(t) * self.arc_turn_rad_s + self.phase_rad;
+            let (sin, cos) = turn.sin_cos();
+            return Some(self.arc_speed_m_s * Vec2::new(cos, sin));
+        }
+        None
+    }
+
+    pub(crate) fn strafe_acceleration(self) -> f32 {
+        // The visible target follows a scripted velocity curve. Its braking
+        // envelope must admit the steepest allowed trapezoidal/triangular
+        // speed slope, including the shorter side of an asymmetric cycle.
+        let response = (0.08 / self.brake_tau_s).clamp(0.28, 1.);
+        (18. + response) * self.strafe_speed_m_s / self.strafe_period_s
+    }
+
+    pub(crate) fn event_times(self, profile: Profile, seconds: f32) -> Vec<f32> {
+        if self.uses_strafe(profile) {
+            let mut times = vec![0.];
+            let period = self.strafe_period_s;
+            let offset = self.phase_rad / TAU;
+            let peak = if profile == Profile::AsymmetricStrafeSpin {
+                if self.modulation_seed & 2 == 0 { 0.22 } else { 0.78 }
+            } else { 0.5 };
+            let phase = if profile == Profile::AsymmetricStrafeSpin { 0.5 * peak } else { 0. };
+            for cycle in 0..((seconds / period) as usize + 3) {
+                for crossing in [phase, phase + 0.5] {
+                    let event = (cycle as f32 + crossing - offset) * period;
+                    if event > 0. && event < seconds { times.push(event); }
+                }
+            }
+            return times;
+        }
+        if matches!(profile, Profile::OrbitArc | Profile::EvasiveCombined | Profile::ExtremeRangeCombined) {
+            return vec![0., self.arc_reversal_s];
+        }
+        Vec::new()
     }
 
     pub(crate) fn smooth(self, speed: f32, requested: f32, dt: f32) -> f32 {
@@ -127,6 +210,26 @@ mod tests {
                 let rising = slopes.iter().copied().fold(0_f32, f32::max);
                 assert!((rising / -falling - 1.).abs() > 0.5);
             }
+        }
+    }
+
+    #[test]
+    fn stage7_motion_draws_bounded_commands_and_a_continuous_arc_reversal() {
+        for seed in 0..64 {
+            let domain = Domain::new(seed, DistanceBand::ExtremeNear, true, Some(Wave::PauseReverse));
+            assert!((1.6..2.0).contains(&domain.distance_m));
+            assert!((0.6..1.8).contains(&domain.strafe_period_s));
+            assert!((1.2..3.4).contains(&domain.strafe_speed_m_s));
+            let t = domain.arc_reversal_s;
+            let arc = |t| domain.maneuver(Profile::OrbitArc, t).unwrap();
+            assert!((1.199..3.201).contains(&arc(t).length()));
+            assert!(arc(t - 0.01).distance(arc(t + 0.01)) < 1e-4);
+            assert!(arc(t).distance(arc(t + 0.15)) > 0.05);
+            let events = domain.event_times(Profile::PeriodicStrafe, 18.);
+            assert!(events.len() > 16 && events.windows(2).all(|w| w[0] < w[1]));
+            let samples: Vec<_> = (0..200).map(|i| domain.rate(i as f32 / 100.).unwrap()).collect();
+            assert!(samples.iter().any(|w| w.abs() < 0.01));
+            assert!(samples.iter().any(|w| *w < -1.) && samples.iter().any(|w| *w > 1.));
         }
     }
 }

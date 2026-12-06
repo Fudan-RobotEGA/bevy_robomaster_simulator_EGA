@@ -14,7 +14,7 @@ use crate::{
     robomaster::prelude::ArmorRoot,
     systems::patrol::PatrolRobot,
     talos::{to_ros_quat, to_ros_translation},
-    testing::{baseline_motion::{self, MotionPlan, Profile}, cli::SimulatorCli, domain_motion::Domain},
+    testing::{baseline_motion::{self, CruiseLane, MotionPlan, Profile}, cli::SimulatorCli, domain_motion::{DistanceBand, Domain}},
 };
 
 // The real detector has intermittent observations when a plate faces the camera
@@ -154,6 +154,8 @@ struct Manifest {
     geometry: Geometry,
     #[serde(skip_serializing_if = "Option::is_none")]
     domain: Option<Domain>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    maneuver_events_s: Vec<f32>,
 }
 
 pub(crate) struct Recorder {
@@ -256,6 +258,7 @@ pub(crate) struct BaselineRun {
     recorder: Option<Arc<Recorder>>,
     last: Option<Sample>,
     linear_sign: f32,
+    cruise_lane: Option<CruiseLane>,
     domain: Option<Domain>,
 }
 
@@ -274,6 +277,7 @@ impl BaselineRun {
             recorder: None,
             last: None,
             linear_sign: 1.0,
+            cruise_lane: None,
             domain: cli.baseline_domain(),
         })
     }
@@ -332,6 +336,22 @@ fn initialize(
         }
     }
     let [Some(a), Some(b), Some(c), Some(d)] = plates else { return };
+    if run.profile == Profile::LinearMulti {
+        let seed = run.seed;
+        if let Some(domain) = run.domain.as_mut() {
+            let jitter = ((seed % 13) as f32 / 12. - 0.5) * 0.04;
+            domain.distance_m = match domain.band {
+                DistanceBand::Near => 2.10 + jitter,
+                DistanceBand::Mid => 3.43 + jitter,
+                DistanceBand::Far => 5.22 + jitter,
+                _ => domain.distance_m,
+            };
+            run.cruise_lane = Some(CruiseLane::new(
+                Vec2::new(observer_position.0.x, observer_position.0.z - domain.distance_m),
+                seed, domain.distance_m,
+            ));
+        }
+    }
     let start = || -> Result<_, Box<dyn std::error::Error>> {
         let geometry = Geometry::from_plates([a, b, c, d])?;
         let step_s = fixed.timestep().as_secs_f64();
@@ -345,6 +365,8 @@ fn initialize(
             segments: MotionPlan::new(run.profile, run.seed, steps, step_s),
             geometry,
             domain: run.domain,
+            maneuver_events_s: run.domain.map_or_else(Vec::new, |domain|
+                domain.event_times(run.profile, run.seconds as f32)),
         })?;
         Ok((geometry, step_s, steps, recorder))
     };
@@ -387,7 +409,22 @@ fn drive(
     let distance = run.domain.map_or(5., |d| d.distance_m);
     let p = Vec2::new(position.0.x, position.0.z + distance - 5.);
     let v = Vec2::new(velocity.0.x, velocity.0.z);
-    let desired = if run.profile == Profile::Linear {
+    let desired = if run.cruise_lane.is_some() {
+        Vec2::ZERO // The corridor integrates its own exact cruise and braking rate.
+    } else if let Some(demand) = run.domain.and_then(|domain| domain.maneuver(run.profile, run.tick as f32 * dt)) {
+        let center = Vec2::new(0., -5.);
+        let offset = p - center;
+        // Keep the whole orbit inside the visible patch. The correction
+        // begins outside its centre region and leaves short strafes intact.
+        let inward = offset.signum() * (offset.abs() - Vec2::new(0.60, 0.85)).max(Vec2::ZERO) * 4.;
+        let desired = demand - inward;
+        if run.profile == Profile::ExtremeRangeCombined {
+            let limits = if distance < 2. { (1.6, 2.0) } else { (5.8, 6.8) };
+            let range = -position.0.z;
+            let correction = ((range - limits.1).max(0.) - (limits.0 - range).max(0.)) * 10.;
+            Vec2::new(desired.x, desired.y.clamp(-0.7, 0.7) + correction)
+        } else { desired }
+    } else if run.profile == Profile::Linear {
         if p.x.abs() > 0.92 && p.x.signum() == run.linear_sign {
             run.linear_sign = -run.linear_sign;
         }
@@ -397,9 +434,15 @@ fn drive(
     } else {
         Vec2::new(requested.x, requested.z)
     };
-    let v = if let Some(domain) = run.domain {
-        let desired = Vec2::new(domain.smooth(v.x, desired.x, dt), domain.smooth(v.y, desired.y, dt));
-        baseline_motion::cruise_velocity(p, v, desired, dt)
+    let v = if let Some(lane) = run.cruise_lane {
+        lane.velocity(Vec2::new(position.0.x, position.0.z), v, requested.length(), &mut run.linear_sign, dt)
+    } else if let Some(domain) = run.domain {
+        if domain.uses_strafe(run.profile) {
+            baseline_motion::scripted_strafe_velocity(p, v, desired, dt, domain.strafe_acceleration())
+        } else {
+            let desired = Vec2::new(domain.smooth(v.x, desired.x, dt), domain.smooth(v.y, desired.y, dt));
+            baseline_motion::cruise_velocity(p, v, desired, dt)
+        }
     } else if run.profile == Profile::LinearMulti {
         baseline_motion::cruise_velocity(p, v, desired, dt)
     } else {
@@ -434,7 +477,7 @@ fn drive(
 
 fn domain_observer(
     run: Res<BaselineRun>,
-    target: Query<&Position, (With<PatrolRobot>, Without<Controlled>)>,
+    target: Query<(&Position, &LinearVelocity), (With<PatrolRobot>, Without<Controlled>)>,
     observer: Query<(&Position, &Transform, &mut LinearVelocity), (With<Controlled>, With<Infantry>, Without<InfantryGimbal>)>,
     gimbal: Query<&mut Transform, (With<Controlled>, With<InfantryGimbal>, Without<InfantryLaunchOffset>)>,
     launch_mount: Query<&Transform, (With<Controlled>, With<InfantryLaunchOffset>, Without<InfantryGimbal>)>,
@@ -442,11 +485,17 @@ fn domain_observer(
     let Some(domain) = run.domain else { return };
     if run.tick == 0 { return; }
     let (mut observer, mut gimbal) = (observer, gimbal);
-    let (Ok(target), Ok((origin, root, mut velocity)), Ok(mut gimbal), Ok(mount)) =
+    let (Ok((target, target_velocity)), Ok((origin, root, mut velocity)), Ok(mut gimbal), Ok(mount)) =
         (target.single(), observer.single_mut(), gimbal.single_mut(), launch_mount.single()) else { return };
     let dt = run.step_s as f32;
     let t = run.tick as f32 * dt;
-    velocity.0 = domain.observer_velocity(t);
+    velocity.0 = if run.cruise_lane.is_some() && domain.observer_speed_m_s > 0. {
+        // The test observer moves parallel to the lane at a fraction of the
+        // target speed so the entire cruise remains in the assigned annulus.
+        target_velocity.0 * (domain.observer_speed_m_s * 0.22).clamp(0.22, 0.45)
+    } else {
+        domain.observer_velocity(t)
+    };
     let interest = target.0 + Vec3::new(0.12 * (1.1 * t + domain.phase_rad).sin(), 0.17, 0.);
     let sight = Transform::from_translation(origin.0).looking_at(interest, Vec3::Y).rotation;
     let optical_mount = mount.rotation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);

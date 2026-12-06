@@ -231,7 +231,12 @@ pub struct SimulatorCli {
 impl SimulatorCli {
     pub(crate) fn baseline_domain(&self) -> Option<Domain> {
         let wave = self.baseline_wave.or_else(|| {
-            matches!(self.baseline, Some(Profile::PeriodicSpin | Profile::CombinedLong)).then_some(Wave::Harmonic)
+            match self.baseline {
+                Some(Profile::AsymmetricStrafeSpin) => Some(Wave::PauseReverse),
+                Some(Profile::PeriodicSpin | Profile::CombinedLong |
+                     Profile::EvasiveCombined | Profile::ExtremeRangeCombined) => Some(Wave::Harmonic),
+                _ => None,
+            }
         });
         self.baseline_domain.map(|band| Domain::new(self.baseline_seed, band, self.baseline_mobile, wave))
     }

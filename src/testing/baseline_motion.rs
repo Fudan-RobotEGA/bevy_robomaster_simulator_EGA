@@ -23,6 +23,11 @@ pub enum Profile {
     StartStopReversal,
     #[serde(rename = "combined")]
     CombinedLong,
+    PeriodicStrafe,
+    OrbitArc,
+    EvasiveCombined,
+    AsymmetricStrafeSpin,
+    ExtremeRangeCombined,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -248,6 +253,45 @@ pub fn lane_velocity(position: Vec2, commanded: Vec2, direction: &mut f32) -> Ve
     commanded * *direction
 }
 
+/// Stage 8 steady corridor. Near-range trials use a shorter chord of the
+/// viewing annulus so a fixed observer stays in the intended range bucket.
+#[derive(Clone, Copy)]
+pub(crate) struct CruiseLane {
+    center: Vec2,
+    axis: Vec2,
+    half_length: f32,
+}
+
+impl CruiseLane {
+    pub(crate) fn new(center: Vec2, seed: u64, distance: f32) -> Self {
+        let (half_length, max_angle) = if distance < 3.2 {
+            (2.16, 0.024)
+        } else if distance < 5. {
+            (3.25, 0.080)
+        } else {
+            (3.80, 0.110)
+        };
+        let angle = ((seed % 17) as f32 / 8. - 1.) * max_angle;
+        let (sin, cos) = angle.sin_cos();
+        Self { center, axis: Vec2::new(cos, sin), half_length }
+    }
+
+    pub(crate) fn velocity(self, position: Vec2, velocity: Vec2, speed: f32, direction: &mut f32, dt: f32) -> Vec2 {
+        const ACCELERATION: f32 = 36.;
+        let position = (position - self.center).dot(self.axis);
+        let current = velocity.dot(self.axis);
+        let mut remaining = self.half_length - position * *direction;
+        if remaining < 0.006 && current.abs() <= ACCELERATION * dt {
+            *direction = -*direction;
+            remaining = self.half_length - position * *direction;
+        }
+        let step = ACCELERATION * dt;
+        let safe = (step * step + 2. * ACCELERATION * remaining.max(0.)).sqrt() - step;
+        let demand = *direction * speed.min(safe);
+        self.axis * (current + (demand - current).clamp(-step, step))
+    }
+}
+
 fn ticks(seconds: f64, step_s: f64) -> u32 {
     ((seconds / step_s).round() as u32).max(1)
 }
@@ -266,9 +310,21 @@ pub fn cruise_velocity(position: Vec2, current: Vec2, desired: Vec2, dt: f32) ->
 }
 
 fn bounded_velocity(position: Vec2, current: Vec2, correction: Vec2, dt: f32) -> Vec2 {
+    bounded_velocity_at(position, current, correction, dt, LINEAR_ACCEL_LIMIT)
+}
+
+pub(crate) fn scripted_strafe_velocity(
+    position: Vec2, current: Vec2, desired: Vec2, dt: f32, acceleration: f32,
+) -> Vec2 {
+    bounded_velocity_at(position, current, desired - current, dt, acceleration)
+}
+
+fn bounded_velocity_at(
+    position: Vec2, current: Vec2, correction: Vec2, dt: f32, acceleration: f32,
+) -> Vec2 {
     // Reserve equal braking authority on both axes. Bound speed by the distance
     // needed for this step and the subsequent stop, even after a command changes.
-    let axis_accel = LINEAR_ACCEL_LIMIT * std::f32::consts::FRAC_1_SQRT_2;
+    let axis_accel = acceleration * std::f32::consts::FRAC_1_SQRT_2;
     let safe_speed = |remaining: Vec2| {
         let term = axis_accel * dt;
         let speed = |d: f32| (term * term + 2.0 * axis_accel * d.max(0.0)).sqrt() - term;
@@ -291,6 +347,37 @@ pub fn smooth_rate(current: f32, desired: f32, dt: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage8_corridor_has_sustained_cruise_for_every_speed() {
+        const STEPS: usize = 2160;
+        let dt = 1. / 120.;
+        for distance in [2.1, 3.43, 5.22] {
+            for seed in 0..6 {
+                let center = Vec2::new(0., -distance);
+                let lane = CruiseLane::new(center, seed, distance);
+                let plan = MotionPlan::new(Profile::LinearMulti, seed, STEPS as u32, dt as f64);
+                let speed = plan.commands(0, dt).0.length();
+                let (mut position, mut velocity, mut direction) = (center, Vec2::ZERO, 1.);
+                let mut truth = vec![];
+                for _ in 0..STEPS {
+                    velocity = lane.velocity(position, velocity, speed, &mut direction, dt);
+                    position += velocity * dt;
+                    truth.push(velocity);
+                }
+                let steady = (0..STEPS).filter(|&i| {
+                    truth[i.saturating_sub(42)..=(i + 36).min(STEPS - 1)].iter()
+                        .all(|&v| (v - truth[i]).length() <= 0.05)
+                }).count();
+                assert!(steady * 5 > STEPS * 2, "seed={seed}, range={distance}, steady={steady}");
+                for sign in [-1., 1.] {
+                    let longest = truth.split(|v| (v.dot(lane.axis) - sign * speed).abs() > 0.01)
+                        .map(<[Vec2]>::len).max().unwrap();
+                    assert!(longest as f32 * dt > 1.2, "seed={seed}, range={distance}, cruise={longest}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn stage4_presets_cover_speed_bands_and_sustained_periods() {
