@@ -210,6 +210,7 @@ fn main() {
                     clear_controller_input,
                     sample_keyboard_controller,
                     sample_gamepad_controller,
+                    crate::testing::benchmark::apply_auto_benchmark_input,
                     update_auto_aim_subscription,
                     following_controls,
                     switch_slapper_control,

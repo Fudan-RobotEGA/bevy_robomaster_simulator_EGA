@@ -199,6 +199,14 @@ pub struct SimulatorCli {
     #[arg(long = "benchmark", value_parser = validate_positive)]
     pub benchmark: Option<f32>,
 
+    /// 配合 --benchmark 使用：自动开启自瞄订阅、预热后按外部 fire_advice 发射，评测结束后打印汇总并退出
+    #[arg(long = "auto-benchmark-fire", requires = "benchmark")]
+    pub auto_benchmark_fire: bool,
+
+    /// 配合 --auto-benchmark-fire 使用：开始计入命中率前的预热秒数 (默认 3.0s)
+    #[arg(long = "benchmark-warmup", requires = "auto_benchmark_fire", value_parser = validate_non_negative)]
+    pub benchmark_warmup: Option<f32>,
+
     /// Fixed-observer four-plate EKF baseline in the flat arena (Talos capture).
     #[arg(long, value_enum, requires = "truth_dir")]
     pub baseline: Option<Profile>,
@@ -416,6 +424,11 @@ impl SimulatorCli {
         if let Some(duration) = self.benchmark {
             benchmark.target_duration = duration;
             benchmark.pending_auto_start = Some(duration);
+            if self.auto_benchmark_fire {
+                benchmark.auto_fire = true;
+                benchmark.auto_exit = true;
+                benchmark.warmup_remaining = self.benchmark_warmup.unwrap_or(3.0);
+            }
         }
 
         (config, ui_state, benchmark)
@@ -451,6 +464,28 @@ mod tests {
         assert_eq!(cfg.distance, 5.0);
         assert!(ui.drawer_open);
         assert_eq!(bench.pending_auto_start, None);
+        assert!(!bench.auto_fire);
+        assert!(!bench.auto_exit);
+    }
+
+    #[test]
+    fn auto_benchmark_fire_enables_warmup_and_auto_exit() {
+        let cli = SimulatorCli::try_parse_from([
+            "daedalus",
+            "--preset",
+            "5m-spin",
+            "--benchmark",
+            "12",
+            "--auto-benchmark-fire",
+            "--benchmark-warmup",
+            "2.5",
+        ])
+        .unwrap();
+        let (_, _, bench) = cli.build_testing_resources();
+        assert_eq!(bench.pending_auto_start, Some(12.0));
+        assert!(bench.auto_fire);
+        assert!(bench.auto_exit);
+        assert_eq!(bench.warmup_remaining, 2.5);
     }
 
     #[test]
