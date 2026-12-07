@@ -437,7 +437,9 @@ fn drive(
     let v = if let Some(lane) = run.cruise_lane {
         lane.velocity(Vec2::new(position.0.x, position.0.z), v, requested.length(), &mut run.linear_sign, dt)
     } else if let Some(domain) = run.domain {
-        if domain.uses_strafe(run.profile) {
+        if domain.stage9_speed_band.is_some() && run.profile == Profile::StartStopReversal {
+            baseline_motion::scripted_strafe_velocity(p, v, desired, dt, 30.)
+        } else if domain.uses_strafe(run.profile) {
             baseline_motion::scripted_strafe_velocity(p, v, desired, dt, domain.strafe_acceleration())
         } else {
             let desired = Vec2::new(domain.smooth(v.x, desired.x, dt), domain.smooth(v.y, desired.y, dt));
@@ -459,7 +461,7 @@ fn drive(
                  f64::from(run.tick) * run.step_s < 10.);
             let w = if let Some(domain) = run.domain {
                 let want = domain.rate(run.tick as f32 * dt).unwrap_or(requested_rate);
-                if run.profile == Profile::SpinMulti { want }
+                if run.profile == Profile::SpinMulti || domain.stage9_speed_band.is_some() { want }
                 else { domain.smooth(base.yaw_velocity, want, dt) }
             } else if exact_rate {
                 requested_rate

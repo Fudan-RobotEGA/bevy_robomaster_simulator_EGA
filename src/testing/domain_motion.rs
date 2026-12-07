@@ -19,6 +19,8 @@ pub(crate) enum Wave {
     BandlimitedRandom,
     AsymmetricTriangle,
     PauseReverse,
+    Constant,
+    FastReverse,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -41,6 +43,8 @@ pub(crate) struct Domain {
     pub arc_turn_rad_s: f32,
     pub arc_reversal_s: f32,
     pub lateral_heading_rad: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage9_speed_band: Option<u8>,
 }
 
 impl Domain {
@@ -53,7 +57,7 @@ impl Domain {
             DistanceBand::Extreme => 5.8..6.8,
             DistanceBand::ExtremeNear => 1.6..2.0,
         };
-        Self {
+        let mut domain = Self {
             band,
             distance_m: rng.random_range(range),
             yaw_rad: rng.random_range(0.0..TAU),
@@ -72,7 +76,23 @@ impl Domain {
             arc_turn_rad_s: rng.random_range(0.5..1.8),
             arc_reversal_s: rng.random_range(7.5..10.5),
             lateral_heading_rad: rng.random_range(-0.36..0.36),
+            stage9_speed_band: None,
+        };
+        // Reserve Stage 9 seed blocks without changing any earlier scenarios.
+        if (730000..735000).contains(&seed) {
+            let tier = (seed % 1000 / 100).min(2) as u8;
+            let (low, cap) = [(2., 8.), (8., 14.), (14., 20.)][tier as usize];
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            domain.base_rad_s = sign * if matches!(wave, Some(Wave::Constant | Wave::FastReverse)) {
+                cap
+            } else { (low + cap) * 0.5 };
+            domain.amplitude_rad_s = (cap - low) * 0.5;
+            domain.frequency_hz = rng.random_range(0.35..2.0);
+            domain.accel_tau_s = rng.random_range(0.015..0.035);
+            domain.brake_tau_s = rng.random_range(0.015..0.035);
+            domain.stage9_speed_band = Some(tier);
         }
+        domain
     }
 
     pub(crate) fn observer_velocity(self, t: f32) -> Vec3 {
@@ -83,6 +103,11 @@ impl Domain {
         let phase = self.frequency_hz * t + self.phase_rad / TAU;
         let cycle = phase.fract();
         let envelope = match self.wave? {
+            Wave::Constant => return Some(self.base_rad_s),
+            Wave::FastReverse => {
+                // Smooth crossing with no dwell at zero, independent of frame rate.
+                return Some(self.base_rad_s * (9. * (TAU * cycle).sin()).tanh());
+            }
             Wave::Harmonic => (TAU * cycle).sin(),
             Wave::Trapezoid => (6. * (0.5 - (2. * cycle - 1.).abs())).clamp(-1., 1.),
             Wave::AsymmetricTriangle => {
@@ -117,6 +142,12 @@ impl Domain {
     }
 
     pub(crate) fn maneuver(self, profile: Profile, t: f32) -> Option<Vec2> {
+        if self.stage9_speed_band.is_some() && profile == Profile::StartStopReversal {
+            let phase = (t / 1.4).fract();
+            let sign = if (t / 1.4).floor() % 2. == 0. { 1. } else { -1. };
+            let speed = if (0.18..0.57).contains(&phase) { sign * 2.4 } else { 0. };
+            return Some(speed * Vec2::new(1., self.lateral_heading_rad * 0.25));
+        }
         if self.uses_strafe(profile) {
             let phase = t / self.strafe_period_s + self.phase_rad / TAU;
             let cycle = phase.fract();
@@ -149,6 +180,18 @@ impl Domain {
     }
 
     pub(crate) fn event_times(self, profile: Profile, seconds: f32) -> Vec<f32> {
+        if self.stage9_speed_band.is_some() {
+            if profile == Profile::StartStopReversal {
+                return (0..((seconds / 1.4) as usize + 1)).flat_map(|i|
+                    [1.4 * (i as f32 + 0.18), 1.4 * (i as f32 + 0.57)])
+                    .filter(|t| *t < seconds).collect();
+            }
+            if self.wave == Some(Wave::FastReverse) {
+                return (1..(seconds * self.frequency_hz * 2. + 3.) as usize)
+                    .map(|i| (i as f32 * 0.5 - self.phase_rad / TAU) / self.frequency_hz)
+                    .filter(|t| *t > 0. && *t < seconds).collect();
+            }
+        }
         if self.uses_strafe(profile) {
             let mut times = vec![0.];
             let period = self.strafe_period_s;
@@ -180,6 +223,34 @@ impl Domain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage9_rates_cover_bands_and_cross_zero_without_dwell() {
+        let bounds = [(2., 8.), (8., 14.), (14., 20.)];
+        for (tier, (low, high)) in bounds.into_iter().enumerate() {
+            for wave in [Wave::Constant, Wave::Harmonic, Wave::Trapezoid,
+                         Wave::AsymmetricTriangle, Wave::BandlimitedRandom] {
+                let motion = Domain::new(730000 + 100 * tier as u64, DistanceBand::Mid, false, Some(wave));
+                for tick in 0..2160 {
+                    let speed = motion.rate(tick as f32 / 120.).unwrap().abs();
+                    assert!((low - 1e-5..=high + 1e-5).contains(&speed));
+                }
+            }
+        }
+        let motion = Domain::new(733200, DistanceBand::Mid, false, Some(Wave::FastReverse));
+        let mut near_zero = 0;
+        let mut peak = 0;
+        for tick in 0..2160 {
+            let value = motion.rate(tick as f32 / 120.).unwrap().abs();
+            near_zero += usize::from(value < 1.);
+            peak += usize::from(value > 19.9);
+        }
+        assert!(near_zero < 100 && peak > 500);
+        let motion = Domain::new(730007, DistanceBand::Mid, false, None);
+        assert_eq!(motion.maneuver(Profile::StartStopReversal, 0.), Some(Vec2::ZERO));
+        assert!(motion.maneuver(Profile::StartStopReversal, 0.35).unwrap().length() >= 2.4);
+        assert_eq!(motion.maneuver(Profile::StartStopReversal, 1.), Some(Vec2::ZERO));
+    }
 
     #[test]
     fn distance_bands_and_observer_motion_are_independent() {
