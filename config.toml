@@ -44,7 +44,7 @@ near = 0.1
 far = 80.0
 
 [livox_ros]
-enabled = true
+enabled = false
 frame_id = "camera_link"
 publish_freq = 10.0
 points_per_second = 400000
