@@ -56,7 +56,13 @@ pub fn update_help_text(
     auto_aim: Res<SubscribeAutoAim>,
     stats: Res<ProjectileStatistics>,
     controller: Res<ControllerState>,
+    mut last_update: Local<Option<std::time::Instant>>,
 ) {
+    let now = std::time::Instant::now();
+    if last_update.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(200)) {
+        return;
+    }
+    *last_update = Some(now);
     let next = create_help_text(
         auto_aim.load(std::sync::atomic::Ordering::Acquire),
         &stats,

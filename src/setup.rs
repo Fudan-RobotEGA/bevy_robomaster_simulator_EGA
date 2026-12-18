@@ -80,8 +80,9 @@ pub fn setup(
 pub fn ensure_active_camera_fallback(
     mut main_camera_query: Query<&mut Camera, With<MainCamera>>,
     preview_camera_query: Query<Entity, With<crate::capture::PreviewCamera>>,
+    capture_camera_query: Query<Entity, With<crate::capture::CaptureCamera>>,
 ) {
-    if preview_camera_query.is_empty() {
+    if preview_camera_query.is_empty() && capture_camera_query.is_empty() {
         for mut cam in &mut main_camera_query {
             if !cam.is_active {
                 info!("Preview camera not found; activating main 3D camera as active viewport");

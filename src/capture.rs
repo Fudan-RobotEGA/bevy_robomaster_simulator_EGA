@@ -134,6 +134,9 @@ pub(crate) fn limit_preview_frame_rate(
 }
 
 pub fn setup_preview_window(world: &mut World) {
+    if std::env::var("DAEDALUS_HEADLESS").is_ok_and(|v| v == "1") {
+        return;
+    }
     let preview_enabled = world
         .resource::<crate::config::SimulationConfig>()
         .preview

@@ -99,6 +99,51 @@ impl SnapshotAsync for TalosSnapshot {
             .is_ok_and(|publisher| publisher.can_publish_synchronized_image(self.frame_seq))
     }
 
+    fn try_capture_direct(
+        &mut self,
+        _frame_id: Option<CaptureFrameId>,
+        kind: CapturedFrameKind,
+        width: u32,
+        height: u32,
+        write_into: &mut dyn FnMut(&mut [u8]),
+    ) -> bool {
+        if kind != CapturedFrameKind::Rgb8
+            || width == 0
+            || height == 0
+            || width > IMAGE_WIDTH
+            || height > IMAGE_HEIGHT
+        {
+            return false;
+        }
+        if let Ok(mut publisher) = self.ctx.lock() {
+            let published = publisher.try_publish_synchronized_image_with_writer(
+                width,
+                height,
+                self.frame_seq,
+                self.timestamp_ns,
+                |dst| write_into(dst),
+                |publisher| {
+                    publish_pose_data(publisher, self.frame_seq, self.timestamp_ns, &self.pose);
+                },
+            );
+            if published {
+                if let Some(snapshot) = self.baseline.take() {
+                    snapshot.publish(self.frame_seq, self.timestamp_ns);
+                }
+            }
+            trace!(
+                target: "talos_capture_metrics",
+                seq = self.frame_seq,
+                published,
+                timestamp_ns = self.timestamp_ns,
+                age_us = now_ns().saturating_sub(self.timestamp_ns) / 1000,
+                "Talos capture (direct)"
+            );
+            return true;
+        }
+        false
+    }
+
     fn captured(&mut self, frame: CapturedFrame<'_>) {
         if frame.kind != CapturedFrameKind::Rgb8 {
             return;
@@ -114,16 +159,28 @@ impl SnapshotAsync for TalosSnapshot {
             return;
         }
 
-        if frame.width != IMAGE_WIDTH || frame.height != IMAGE_HEIGHT {
+        let expected_bytes = frame.width as usize * frame.height as usize * 3;
+        if frame.width == 0
+            || frame.height == 0
+            || frame.width > IMAGE_WIDTH
+            || frame.height > IMAGE_HEIGHT
+            || frame.data.len() != expected_bytes
+        {
             warn!(
-                "image reesolution mismatched: expected {}x{}, got {}x{}",
-                IMAGE_WIDTH, IMAGE_HEIGHT, frame.width, frame.height
+                "image resolution invalid for Talos pool (max {}x{}): got {}x{} ({} bytes)",
+                IMAGE_WIDTH,
+                IMAGE_HEIGHT,
+                frame.width,
+                frame.height,
+                frame.data.len()
             );
             return;
         }
 
         if let Ok(mut publisher) = self.ctx.lock() {
-            let published = publisher.try_publish_synchronized_image(
+            let published = publisher.try_publish_synchronized_image_sized(
+                frame.width,
+                frame.height,
                 frame.data,
                 self.frame_seq,
                 self.timestamp_ns,

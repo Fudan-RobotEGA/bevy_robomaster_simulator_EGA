@@ -60,7 +60,23 @@ impl ShmPublisher {
     ) where
         F: FnOnce(&mut Self),
     {
-        assert_eq!(data.len(), IMAGE_SIZE, "Image size mismatch");
+        self.publish_image_with_dims(IMAGE_WIDTH, IMAGE_HEIGHT, data, seq, timestamp_ns, before_commit);
+    }
+
+    pub fn publish_image_with_dims<F>(
+        &mut self,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        seq: u64,
+        timestamp_ns: u64,
+        before_commit: F,
+    ) where
+        F: FnOnce(&mut Self),
+    {
+        let expected_bytes = width as usize * height as usize * 3;
+        assert!(width > 0 && height > 0 && expected_bytes <= IMAGE_SIZE, "Image dimensions exceed pool capacity");
+        assert_eq!(data.len(), expected_bytes, "Image size mismatch");
 
         let buffer_id = self.current_buffer_id;
         self.current_buffer_id = (self.current_buffer_id + 1) % 3;
@@ -68,7 +84,7 @@ impl ShmPublisher {
         unsafe {
             let pool_ptr = self.image_pool.as_ptr();
             let dst = pool_ptr.add(buffer_id as usize * IMAGE_SIZE);
-            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, IMAGE_SIZE);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, expected_bytes);
         }
 
         // Publish data associated with this image only after the expensive pixel copy. The image
@@ -86,8 +102,8 @@ impl ShmPublisher {
             let slot = producer.borrow_mut();
             slot.seq = seq;
             slot.timestamp_ns = timestamp_ns;
-            slot.width = IMAGE_WIDTH;
-            slot.height = IMAGE_HEIGHT;
+            slot.width = width;
+            slot.height = height;
             slot.buffer_id = buffer_id;
             slot.format = 0;
             producer.publish();
@@ -105,13 +121,93 @@ impl ShmPublisher {
     where
         F: FnOnce(&mut Self),
     {
+        self.try_publish_synchronized_image_sized(
+            IMAGE_WIDTH,
+            IMAGE_HEIGHT,
+            data,
+            seq,
+            timestamp_ns,
+            before_commit,
+        )
+    }
+
+    #[must_use]
+    pub fn try_publish_synchronized_image_sized<F>(
+        &mut self,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        seq: u64,
+        timestamp_ns: u64,
+        before_commit: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut Self),
+    {
         // Never publish an older async readback, and never overwrite one half of an image/pose
         // bundle while the consumer is between the two triple buffers.
         if !self.can_publish_synchronized_image(seq) {
             return false;
         }
 
-        self.publish_image_with(data, seq, timestamp_ns, before_commit);
+        self.publish_image_with_dims(width, height, data, seq, timestamp_ns, before_commit);
+        self.last_synchronized_frame_seq = Some(seq);
+        true
+    }
+
+    #[must_use]
+    pub fn try_publish_synchronized_image_with_writer<W, F>(
+        &mut self,
+        width: u32,
+        height: u32,
+        seq: u64,
+        timestamp_ns: u64,
+        write_pixels: W,
+        before_commit: F,
+    ) -> bool
+    where
+        W: FnOnce(&mut [u8]),
+        F: FnOnce(&mut Self),
+    {
+        if !self.can_publish_synchronized_image(seq) {
+            return false;
+        }
+        let expected_bytes = width as usize * height as usize * 3;
+        assert!(
+            width > 0 && height > 0 && expected_bytes <= IMAGE_SIZE,
+            "Image dimensions exceed pool capacity"
+        );
+
+        let buffer_id = self.current_buffer_id;
+        self.current_buffer_id = (self.current_buffer_id + 1) % 3;
+
+        unsafe {
+            let pool_ptr = self.image_pool.as_ptr();
+            let dst = pool_ptr.add(buffer_id as usize * IMAGE_SIZE);
+            let dst_slice = std::slice::from_raw_parts_mut(dst, expected_bytes);
+            write_pixels(dst_slice);
+        }
+
+        before_commit(self);
+
+        unsafe {
+            let meta = self.meta_region.as_mut::<ShmMetaRegion>();
+            let mut producer = TripleBufferProducer::new(
+                &meta.image.state,
+                &mut meta.image.write_idx,
+                &mut meta.image.slots,
+            );
+
+            let slot = producer.borrow_mut();
+            slot.seq = seq;
+            slot.timestamp_ns = timestamp_ns;
+            slot.width = width;
+            slot.height = height;
+            slot.buffer_id = buffer_id;
+            slot.format = 0;
+            producer.publish();
+        }
+
         self.last_synchronized_frame_seq = Some(seq);
         true
     }

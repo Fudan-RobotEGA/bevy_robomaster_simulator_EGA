@@ -724,18 +724,22 @@ pub fn update_ui_visuals(
 ) {
     // 1. Drawer and Collapsed Pill visibility
     if let Ok(mut drawer_vis) = drawer_query.single_mut() {
-        *drawer_vis = if ui_state.drawer_open {
+        drawer_vis.set_if_neq(if ui_state.drawer_open {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
+        });
     }
     if let Ok(mut pill_vis) = pill_query.single_mut() {
-        *pill_vis = if ui_state.drawer_open {
+        pill_vis.set_if_neq(if ui_state.drawer_open {
             Visibility::Hidden
         } else {
             Visibility::Inherited
-        };
+        });
+    }
+
+    if !ui_state.drawer_open {
+        return;
     }
 
     // 2. Dynamic text updates
@@ -839,7 +843,7 @@ pub fn update_ui_visuals(
         } else {
             base_color.0
         };
-        *bg = BackgroundColor(target_color);
+        bg.set_if_neq(BackgroundColor(target_color));
     }
 }
 

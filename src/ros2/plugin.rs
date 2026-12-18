@@ -28,7 +28,7 @@ use r2r::visualization_msgs::msg::Marker;
 use r2r::{Clock, Context, Node, std_msgs::msg::Header, tf2_msgs::msg::TFMessage};
 use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
     sync::{
         Arc, Mutex,
@@ -152,6 +152,7 @@ fn capture_rune(
     qq: HierarchyQuery,
     armor: Query<(Entity, &GlobalTransform, &ArmorRoot)>,
     marker_pub: ResMut<TopicPublisher<OutpostMarkerTopic>>,
+    mut last_tf_marker_pub: Local<Option<Instant>>,
 ) {
     let (odom_pose_pub, muzzle_pose_pub, camera_pose_pub) = origin_publishers;
     let cam_transform = camera.into_inner();
@@ -178,6 +179,13 @@ fn capture_rune(
         "[ROS2] CAMERA_REL pos: [{:.4}, {:.4}, {:.4}]",
         cam_rel.translation.x, cam_rel.translation.y, cam_rel.translation.z
     );
+    let now = Instant::now();
+    let publish_tf_and_markers = last_tf_marker_pub
+        .map_or(true, |last| now.duration_since(last) >= Duration::from_millis(100));
+    let stamp = Clock::to_builtin_time(&res_unwrap!(clock).get_now().unwrap());
+
+    if publish_tf_and_markers {
+    *last_tf_marker_pub = Some(now);
     let mut targets = targets.into_iter().fold(
         HashMap::<Entity, Vec<(String, Transform)>>::new(),
         |mut map, (tf, target, name)| {
@@ -219,9 +227,8 @@ fn capture_rune(
         rot.2.to_degrees()
     );
 
-    let stamp = Clock::to_builtin_time(&res_unwrap!(clock).get_now().unwrap());
     let transform_stamped = tf_tree! {
-        stamp: stamp;
+        stamp: stamp.clone();
 
         "map" {
             "odom" as (gimbal.translation(), Quat::IDENTITY) for odom_pose_pub {
@@ -252,7 +259,6 @@ fn capture_rune(
         }
     };
 
-    let stamp = Clock::to_builtin_time(&res_unwrap!(clock).get_now().unwrap());
     for (mut tff, rotation, armor) in armor_frames {
         tff.rotation = rotation * Quat::from_euler(EulerRot::ZYX, 0.0, 0.0, -PI / 2.0);
         let tf = transform(tff);
@@ -305,6 +311,7 @@ fn capture_rune(
     tf_publisher.publish(TFMessage {
         transforms: transform_stamped,
     });
+    }
     let header = Header { stamp, frame_id: "map".to_string() };
     gimbal_pose_pub.publish(PoseStamped {
         header: header.clone(),

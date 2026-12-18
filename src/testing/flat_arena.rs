@@ -1,8 +1,8 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
 
-use crate::components::{GameLayer, GroundRoot};
-use crate::robomaster::prelude::{PowerRuneRoot, TechCoreRoot};
+use crate::components::{DartProjectile, GameLayer, GroundRoot};
+use crate::robomaster::prelude::{PowerRuneRoot, Projectile, TechCoreRoot};
 use crate::setup::ScanOutpost;
 use crate::testing::kinematics::{MapSelection, TargetKinematicsConfig};
 
@@ -132,7 +132,7 @@ pub fn sync_arena_state(
     mut commands: Commands,
     config: Res<TargetKinematicsConfig>,
     mut last_map: Local<Option<MapSelection>>,
-    added_colliders: Query<Entity, Added<Collider>>,
+    added_colliders: Query<Entity, (Added<Collider>, Without<Projectile>, Without<DartProjectile>)>,
     mut flat_root_query: Query<&mut Visibility, With<FlatArenaRoot>>,
     flat_floor_query: Query<Entity, With<FlatArenaFloor>>,
     mut match_roots_query: Query<

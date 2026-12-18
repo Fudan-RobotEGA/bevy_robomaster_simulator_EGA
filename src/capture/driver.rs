@@ -678,6 +678,17 @@ pub trait SnapshotAsync: Send {
         true
     }
 
+    fn try_capture_direct(
+        &mut self,
+        _frame_id: Option<CaptureFrameId>,
+        _kind: CapturedFrameKind,
+        _width: u32,
+        _height: u32,
+        _write_into: &mut dyn FnMut(&mut [u8]),
+    ) -> bool {
+        false
+    }
+
     fn captured(&mut self, frame: CapturedFrame<'_>);
 }
 
@@ -901,6 +912,29 @@ fn receive_image_from_buffer(mut world: DeferredWorld) {
 
                 let layout = FrameLayout::new(frame_kind, texture_format, width, height)
                     .expect("Unsupported capture texture format");
+
+                if snapshots.len() == 1 {
+                    let (frame_id, snapshot) = &mut snapshots[0];
+                    let direct_started = Instant::now();
+                    let handled = {
+                        let mapped = buffer
+                            .slice(..)
+                            .get_mapped_range()
+                            .expect("capture buffer is mapped and exclusively owned by this task");
+                        let mut writer = |dst: &mut [u8]| layout.write(&mapped, dst);
+                        snapshot.try_capture_direct(*frame_id, frame_kind, width, height, &mut writer)
+                    };
+                    if handled {
+                        metrics
+                            .rgb_pack
+                            .record(direct_started.elapsed().as_nanos() as u64);
+                        buffer.unmap();
+                        free_buffers.lock().unwrap().push(buffer);
+                        metrics.report();
+                        return;
+                    }
+                }
+
                 let mut frame_bytes = acquire_frame_buffer(&free_frames, layout.output_len());
 
                 let rgb_pack_started = Instant::now();

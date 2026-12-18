@@ -1,10 +1,7 @@
 use bevy::prelude::{App, Resource};
-use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures_lite::StreamExt;
 use bevy::tasks::futures_lite::future::block_on;
-use futures::SinkExt;
-use futures::channel::mpsc;
-use futures::channel::mpsc::{Sender, TryRecvError};
+use futures::channel::mpsc::TryRecvError;
 use r2r::geometry_msgs::msg::{PoseStamped, TwistStamped};
 use r2r::rm_interfaces::msg::GimbalCmd;
 use r2r::sensor_msgs::msg::{CameraInfo, CompressedImage, Image, JointState, PointCloud2};
@@ -18,7 +15,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 enum PublisherSender<T> {
-    Buffered(Sender<T>),
+    Buffered(crossbeam_channel::Sender<T>),
     Latest {
         sender: crossbeam_channel::Sender<T>,
         receiver: crossbeam_channel::Receiver<T>,
@@ -57,12 +54,7 @@ impl<T: RosTopic> TopicPublisher<T> {
         let message = create_message();
         match &self.sender {
             PublisherSender::Buffered(sender) => {
-                let mut sender = sender.clone();
-                AsyncComputeTaskPool::get()
-                    .spawn(async move {
-                        let _ = sender.send(message).await;
-                    })
-                    .detach();
+                let _ = sender.try_send(message);
             }
             PublisherSender::Latest { sender, receiver } => {
                 match sender.try_send(message) {
@@ -138,19 +130,18 @@ fn publisher<T: RosTopic>(node: &mut Node, signal: Arc<AtomicBool>) -> TopicPubl
         });
         TopicPublisher::new(PublisherSender::Latest { sender, receiver })
     } else {
-        let (sender, mut receiver) = mpsc::channel(1024);
-        AsyncComputeTaskPool::get()
-            .spawn(async move {
-                while !signal.load(std::sync::atomic::Ordering::Acquire) {
-                    match receiver.next().await {
-                        Some(message) => {
-                            let _ = publisher.publish(&message);
-                        }
-                        None => break,
+        let (sender, receiver) = crossbeam_channel::bounded(256);
+        std::thread::spawn(move || {
+            while !signal.load(std::sync::atomic::Ordering::Acquire) {
+                match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(message) => {
+                        let _ = publisher.publish(&message);
                     }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
-            })
-            .detach();
+            }
+        });
         TopicPublisher::new(PublisherSender::Buffered(sender))
     }
 }
@@ -228,8 +219,8 @@ topic!(
         "/image_raw" as Image as ImageRawTopic max_rate_hz 20;
         "/image_compressed" as CompressedImage as ImageCompressedTopic max_rate_hz 20;
         "/livox/lidar" as PointCloud2 as LivoxPointCloudTopic;
-        "/tf" as TFMessage as GlobalTransformTopic;
-        "/simulator/marker" as Marker as OutpostMarkerTopic;
+        "/tf" as TFMessage as GlobalTransformTopic max_rate_hz 10;
+        "/simulator/marker" as Marker as OutpostMarkerTopic max_rate_hz 10;
         "/gimbal_pose" as PoseStamped as GimbalPoseTopic;
         "/chassis_velocity" as TwistStamped as ChassisVelocityTopic;
         "/gimbal_origin_velocity" as TwistStamped as GimbalOriginVelocityTopic;

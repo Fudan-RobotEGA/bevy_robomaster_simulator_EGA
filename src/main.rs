@@ -19,6 +19,8 @@ mod talos;
 
 use avian3d::prelude::*;
 use bevy::diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin};
+use bevy::app::{ScheduleRunnerPlugin, TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
+use bevy::window::ExitCondition;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RenderDiagnosticsPlugin;
 use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings, WgpuSettingsPriority};
@@ -118,7 +120,119 @@ pub(crate) fn use_talos_local_capture() -> bool {
     std::env::var("DAEDALUS_TALOS_LOCAL").is_ok_and(|value| value == "1")
 }
 
+#[cfg(target_os = "linux")]
+fn parse_cpu_list(spec: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            if let (Ok(s), Ok(e)) = (start.trim().parse::<usize>(), end.trim().parse::<usize>()) {
+                if s <= e {
+                    cpus.extend(s..=e);
+                }
+            }
+        } else if let Ok(cpu) = part.parse::<usize>() {
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_cpu_affinity() -> Option<usize> {
+    let env_val = std::env::var("DAEDALUS_CPU_AFFINITY").ok();
+    let spec: String = match env_val.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") => {
+            return None;
+        }
+        Some(v) if !v.is_empty() => v.to_owned(),
+        _ => {
+            // Default on 12+ core Linux aarch64 (e.g. AGX Orin 3x4-core DVFS clusters):
+            // concentrate Bevy on cluster 0 (cores 0-3) so schedutil holds peak clock
+            // without cross-cluster L2/L3 cache thrashing.
+            let ncpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0);
+            if cfg!(target_arch = "aarch64") && ncpus >= 12 {
+                "0-3".to_owned()
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let cpus = parse_cpu_list(&spec);
+    if cpus.is_empty() {
+        return None;
+    }
+
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in &cpus {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+            return Some(cpus.len());
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_linux_cpu_affinity() -> Option<usize> {
+    None
+}
+
+fn task_pool_plugin_for_cores(pinned_cores: Option<usize>) -> TaskPoolPlugin {
+    if let Some(n) = pinned_cores {
+        if n <= 6 {
+            let compute_threads = std::env::var("DAEDALUS_COMPUTE_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v >= 1 && v <= 8)
+                .unwrap_or_else(|| n.saturating_sub(2).max(1));
+            return TaskPoolPlugin {
+                task_pool_options: TaskPoolOptions {
+                    min_total_threads: 1,
+                    max_total_threads: n + 2,
+                    io: TaskPoolThreadAssignmentPolicy {
+                        min_threads: 1,
+                        max_threads: 1,
+                        percent: 0.25,
+                        on_thread_spawn: None,
+                        on_thread_destroy: None,
+                    },
+                    async_compute: TaskPoolThreadAssignmentPolicy {
+                        min_threads: 1,
+                        max_threads: 1,
+                        percent: 0.25,
+                        on_thread_spawn: None,
+                        on_thread_destroy: None,
+                    },
+                    compute: TaskPoolThreadAssignmentPolicy {
+                        min_threads: compute_threads,
+                        max_threads: compute_threads,
+                        percent: 1.0,
+                        on_thread_spawn: None,
+                        on_thread_destroy: None,
+                    },
+                },
+            };
+        }
+    }
+    TaskPoolPlugin::default()
+}
+
 fn main() {
+    let pinned_cores = apply_linux_cpu_affinity();
     let cli = crate::testing::SimulatorCli::parse();
     if cli.baseline.is_some() {
         #[cfg(not(feature = "talos"))]
@@ -140,21 +254,43 @@ fn main() {
         );
         PresentMode::AutoNoVsync
     });
+    let headless = std::env::var("DAEDALUS_HEADLESS").is_ok_and(|v| v == "1");
     let mut app = App::new();
-    app.add_plugins((
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    present_mode,
-                    fit_canvas_to_parent: true,
+    if headless {
+        app.add_plugins((
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
                     ..default()
-                }),
-                ..default()
-            })
-            .set(render_plugin_for_platform()),
-        PhysicsPlugins::default(),
-    ));
-    app.insert_resource(WinitSettings::continuous());
+                })
+                .disable::<bevy::winit::WinitPlugin>()
+                .disable::<bevy::audio::AudioPlugin>()
+                .set(render_plugin_for_platform())
+                .set(task_pool_plugin_for_cores(pinned_cores)),
+            ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO),
+            PhysicsPlugins::default(),
+        ));
+        info!("Running in headless mode (DAEDALUS_HEADLESS=1)");
+    } else {
+        app.add_plugins((
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        present_mode,
+                        desired_maximum_frame_latency: std::num::NonZero::new(3),
+                        fit_canvas_to_parent: true,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .disable::<bevy::audio::AudioPlugin>()
+                .set(render_plugin_for_platform())
+                .set(task_pool_plugin_for_cores(pinned_cores)),
+            PhysicsPlugins::default(),
+        ));
+        app.insert_resource(WinitSettings::continuous());
+    }
 
     if std::env::var_os("DAEDALUS_RUSTDESK_KEYBOARD").is_some_and(|value| value == "1") {
         app.init_resource::<RustDeskKeyboard>();
