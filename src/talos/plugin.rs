@@ -33,8 +33,8 @@ impl Default for TalosPluginConfig {
     fn default() -> Self {
         let config = SimulationConfig::default();
         Self {
-            width: IMAGE_WIDTH,
-            height: IMAGE_HEIGHT,
+            width: config.capture.color.width.clamp(1, IMAGE_WIDTH),
+            height: config.capture.color.height.clamp(1, IMAGE_HEIGHT),
             fov_y: config.camera.fov.to_radians(),
             texture_format: TextureFormat::Rgba8UnormSrgb,
         }
@@ -91,11 +91,12 @@ impl Plugin for TalosPlugin {
         }
 
         app.insert_resource(TalosEnabled(AtomicBool::new(true)));
-        app.add_systems(Last, (advance_talos_frame_stamp, heartbeat_system));
         app.add_systems(
-            Last,
-            publish_talos_runtime_state_system.after(advance_talos_frame_stamp),
+            Update,
+            advance_talos_frame_stamp.after(crate::systems::GameplaySystems::Input),
         );
+        app.add_systems(Last, heartbeat_system);
+        app.add_systems(Last, publish_talos_runtime_state_system);
         app.add_systems(
             Last,
             crate::talos::ground_truth::publish_ground_truth_system

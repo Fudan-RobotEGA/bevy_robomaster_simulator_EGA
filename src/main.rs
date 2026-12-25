@@ -6,6 +6,7 @@ mod handler;
 mod robomaster;
 mod scene;
 mod setup;
+mod shot_trace;
 mod statistic;
 mod systems;
 mod telemetry;
@@ -33,18 +34,21 @@ use clap::Parser;
 use std::sync::atomic::AtomicBool;
 
 use crate::components::{
-    AutoAimFireAdvice, CameraMode, FollowingType, ProjectileCooldown, SubscribeAutoAim,
+    AutoAimFireAdvice, CameraMode, FollowingType, PendingProjectileLaunches, ProjectileCooldown,
+    SubscribeAutoAim,
 };
 use crate::config::{ConfigPlugin, SimulationConfig};
 use crate::handler::{on_activate, on_hit};
 use crate::robomaster::prelude::RoboMasterPlugins;
 use crate::setup::setup;
+use crate::shot_trace::ShotTrace;
 use crate::statistic::ProjectileStatistics;
 use crate::systems::{
     ChassisObservationFrame, ControllerState, GameplaySystems, PreviousKinematicState,
     RustDeskKeyboard,
     change_appearance, cleanup_projectiles, clear_controller_input, controller_dart_just_pressed,
-    controller_shoot_pressed, dart_launch, following_controls, freecam_controls, gimbal_controls,
+    controller_shoot_pressed, dart_launch, dispatch_pending_projectile_launches, following_controls,
+    freecam_controls, gimbal_controls,
     gimbal_pid_controls, projectile_aerodynamics, projectile_launch, remote_gimbal_controls,
     remote_vehicle_controls, sample_gamepad_controller, sample_keyboard_controller,
     screenshot_on_f2, screenshot_saving, setup_projectile, switch_slapper_control,
@@ -234,6 +238,7 @@ fn task_pool_plugin_for_cores(pinned_cores: Option<usize>) -> TaskPoolPlugin {
 fn main() {
     let pinned_cores = apply_linux_cpu_affinity();
     let cli = crate::testing::SimulatorCli::parse();
+    let shot_trace = ShotTrace::new(cli.shot_trace.as_deref(), cli.target_truth_trace.as_deref());
     if cli.baseline.is_some() {
         #[cfg(not(feature = "talos"))]
         {
@@ -305,6 +310,7 @@ fn main() {
     app.add_plugins(RoboMasterPlugins)
         .add_plugins(systems::patrol::PatrolPlugin)
         .add_plugins(crate::testing::TestingPlugin::from_cli(cli))
+        .insert_resource(shot_trace)
         .add_plugins(MetalFxPlugin)
         .add_plugins(crate::scene::ScenePlugin)
         .add_plugins(ConfigPlugin)
@@ -319,6 +325,7 @@ fn main() {
         .insert_resource(fixed_time_from_config(&config))
         .insert_resource(SubscribeAutoAim(AtomicBool::new(false)))
         .insert_resource(AutoAimFireAdvice::default())
+        .init_resource::<PendingProjectileLaunches>()
         .insert_resource(ProjectileCooldown(Timer::from_seconds(
             config.projectile.cooldown,
             TimerMode::Once,
@@ -328,6 +335,8 @@ fn main() {
         .add_systems(PostStartup, crate::setup::ensure_active_camera_fallback)
         .add_observer(on_hit)
         .add_observer(on_activate)
+        .add_observer(shot_trace::on_shot_collision)
+        .add_observer(shot_trace::on_shot_collision_end)
         .configure_sets(
             Update,
             (
@@ -388,9 +397,14 @@ fn main() {
         )
         .add_systems(
             PostUpdate,
-            projectile_launch
-                .after(TransformSystems::Propagate)
-                .run_if(controller_shoot_pressed),
+            (
+                shot_trace::update_shot_trace,
+                shot_trace::record_target_truth,
+                dispatch_pending_projectile_launches,
+                projectile_launch.run_if(controller_shoot_pressed),
+            )
+                .chain()
+                .after(TransformSystems::Propagate),
         )
         .add_systems(
             PostUpdate,

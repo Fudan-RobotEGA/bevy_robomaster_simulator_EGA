@@ -107,6 +107,11 @@ pub struct RenderConfig {
     pub metalfx_frame_generation: bool,
     #[serde(alias = "main_camera_metalfx_scale")]
     pub metalfx_scale: f32,
+    /// Off-screen capture camera quality. These affect the image consumed by
+    /// YOLO/PnP, unlike main_camera_fxaa which only affects the preview view.
+    pub capture_msaa: bool,
+    pub capture_fxaa: bool,
+    pub capture_msaa_samples: u32,
 }
 
 impl Default for RenderConfig {
@@ -118,6 +123,9 @@ impl Default for RenderConfig {
             metalfx_temporal: cfg!(target_os = "macos"),
             metalfx_frame_generation: false,
             metalfx_scale: 2.0,
+            capture_msaa: false,
+            capture_fxaa: false,
+            capture_msaa_samples: 4,
         }
     }
 }
@@ -252,8 +260,32 @@ pub struct ProjectileConfig {
     pub mass: f32,
     pub friction: f32,
     pub linear_damping: f32,
+    #[serde(default = "default_launch_delay_mean_s")]
+    pub launch_delay_mean_s: f32,
+    #[serde(default = "default_launch_delay_std_s")]
+    pub launch_delay_std_s: f32,
+    #[serde(default = "default_launch_delay_min_s")]
+    pub launch_delay_min_s: f32,
+    #[serde(default = "default_launch_delay_max_s")]
+    pub launch_delay_max_s: f32,
     #[serde(default)]
     pub aerodynamics: ProjectileAerodynamicsConfig,
+}
+
+fn default_launch_delay_mean_s() -> f32 {
+    0.075
+}
+
+fn default_launch_delay_std_s() -> f32 {
+    0.005
+}
+
+fn default_launch_delay_min_s() -> f32 {
+    0.060
+}
+
+fn default_launch_delay_max_s() -> f32 {
+    0.090
 }
 
 #[derive(Deserialize, Reflect, Clone)]
@@ -394,6 +426,10 @@ impl Default for SimulationConfig {
                     mass: 0.017,
                     friction: 1.1,
                     linear_damping: 0.0,
+                    launch_delay_mean_s: default_launch_delay_mean_s(),
+                    launch_delay_std_s: default_launch_delay_std_s(),
+                    launch_delay_min_s: default_launch_delay_min_s(),
+                    launch_delay_max_s: default_launch_delay_max_s(),
                     aerodynamics: ProjectileAerodynamicsConfig::default(),
                     uav_size: 1.0,
                     uav_vel: 2.0,

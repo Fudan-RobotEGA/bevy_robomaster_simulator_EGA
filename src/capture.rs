@@ -2,6 +2,7 @@ pub mod depth;
 pub mod driver;
 pub mod view_copy;
 
+use bevy::anti_alias::fxaa::Fxaa;
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
 use bevy::render::view::Tonemapping;
@@ -44,6 +45,10 @@ pub fn setup_capture_camera(world: &mut World) {
             frame_generation: config.render.metalfx_frame_generation,
         });
 
+    let (capture_msaa, capture_fxaa, capture_samples) = world
+        .get_resource::<SimulationConfig>()
+        .map(|c| (c.render.capture_msaa, c.render.capture_fxaa, c.render.capture_msaa_samples))
+        .unwrap_or((false, false, 4));
     let mut capture_camera = world.spawn((
         Camera3d::default(),
         Tonemapping::Linear,
@@ -59,9 +64,12 @@ pub fn setup_capture_camera(world: &mut World) {
             far: 10000.0,
             ..default()
         }),
-        Msaa::Off,
+        if capture_msaa { match capture_samples { 2 => Msaa::Sample2, 8 => Msaa::Sample8, _ => Msaa::Sample4 } } else { Msaa::Off },
         CaptureCamera,
     ));
+    if capture_fxaa {
+        capture_camera.insert(Fxaa::default());
+    }
     if cfg!(target_os = "macos") && metalfx.is_some() {
         capture_camera.insert(bevy::core_pipeline::prepass::DepthPrepass);
     }

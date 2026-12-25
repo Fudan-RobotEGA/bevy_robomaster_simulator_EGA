@@ -88,8 +88,29 @@ impl GameLayer {
 #[derive(Component, Deref, DerefMut)]
 pub struct ProjectileLifetime(pub Timer);
 
+/// Marks a spawned projectile whose initial flight has not yet terminated
+/// (no collision end yet and still alive). Used by benchmark drain so
+/// benchmarking stops firing at `target_duration` and waits for all airborne
+/// projectiles to finish flying before finalizing stats and exiting.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct InFlightProjectile;
+
 #[derive(Resource, Deref, DerefMut)]
 pub struct ProjectileCooldown(pub Timer);
+
+#[derive(Clone, Debug)]
+pub struct PendingProjectileLaunch {
+    pub timer: Timer,
+    pub requested_wall_ns: u64,
+    pub requested_real_s: f64,
+    pub requested_sim_s: f64,
+    pub sampled_delay_s: f64,
+}
+
+#[derive(Resource, Default)]
+pub struct PendingProjectileLaunches {
+    pub launches: Vec<PendingProjectileLaunch>,
+}
 
 #[derive(Resource)]
 pub struct ProjectileSetting(pub Handle<Mesh>, pub Handle<StandardMaterial>);

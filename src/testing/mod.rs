@@ -46,8 +46,18 @@ impl Plugin for TestingPlugin {
             baseline_recording::install(app, run);
         }
         let (config, ui_state, benchmark) = self.cli.build_testing_resources();
+        let mut own_patrol = own_patrol::OwnPatrol::default();
+        if let Some(speed) = self.cli.own_patrol_speed {
+            own_patrol.speed_mps = speed;
+        }
+        if let Some(span) = self.cli.own_patrol_span {
+            own_patrol.span_m = span;
+        }
+        if self.cli.own_patrol || self.cli.own_patrol_speed.is_some() || self.cli.own_patrol_span.is_some() {
+            own_patrol.toggle();
+        }
         app.insert_resource(config)
-            .init_resource::<own_patrol::OwnPatrol>()
+            .insert_resource(own_patrol)
             .insert_resource(benchmark)
             .insert_resource(ui_state)
             .add_plugins(FlatArenaPlugin)
@@ -55,6 +65,7 @@ impl Plugin for TestingPlugin {
             .add_observer(ui::on_ui_button_click)
             .add_observer(ui::on_ui_pointer_over)
             .add_observer(ui::on_ui_pointer_out)
+            .add_observer(benchmark::on_projectile_flight_end)
             .add_systems(
                 FixedUpdate,
                 (

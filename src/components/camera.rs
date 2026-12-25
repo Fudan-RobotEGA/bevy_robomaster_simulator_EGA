@@ -26,7 +26,7 @@ pub struct AutoAimFireAdvice {
 }
 
 impl AutoAimFireAdvice {
-    const TIMEOUT: Duration = Duration::from_millis(300);
+    const TIMEOUT: Duration = Duration::from_millis(15);
 
     pub fn update(&mut self, fire: bool, now: Duration) {
         self.fire = fire;

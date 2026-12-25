@@ -207,6 +207,26 @@ pub struct SimulatorCli {
     #[arg(long = "benchmark-warmup", requires = "auto_benchmark_fire", value_parser = validate_non_negative)]
     pub benchmark_warmup: Option<f32>,
 
+    /// 将逐发物理真值（发射、离膛、最近装甲、碰撞结果）写入 CSV 供脱靶归因
+    #[arg(long = "shot-trace", value_name = "PATH")]
+    pub shot_trace: Option<PathBuf>,
+
+    /// 逐帧记录标准装甲在真实云台坐标系中的位置，用于原始PnP/EKF距离对照
+    #[arg(long = "target-truth-trace", value_name = "PATH")]
+    pub target_truth_trace: Option<PathBuf>,
+
+    /// 启用我方底盘自动左右往返平移 (OwnPatrol)
+    #[arg(long = "own-patrol")]
+    pub own_patrol: bool,
+
+    /// 我方底盘往返平移速度 (m/s, 默认 1.5)
+    #[arg(long = "own-patrol-speed", value_parser = validate_positive)]
+    pub own_patrol_speed: Option<f32>,
+
+    /// 我方底盘往返平移跨度 (m, 默认 3.0)
+    #[arg(long = "own-patrol-span", value_parser = validate_positive)]
+    pub own_patrol_span: Option<f32>,
+
     /// Fixed-observer four-plate EKF baseline in the flat arena (Talos capture).
     #[arg(long, value_enum, requires = "truth_dir")]
     pub baseline: Option<Profile>,

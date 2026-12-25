@@ -16,13 +16,13 @@ diagnostics = true
 # On-screen preview camera. Disable to avoid rendering the scene twice (preview + capture).
 enabled = true
 # Limit only the on-screen preview camera; off-screen capture remains uncapped. Zero disables the limit.
-max_fps = 0.0
+max_fps = 15.0
 
 [render]
 # Expensive on large scenes; disable for higher FPS.
 shadows = false
 # Main on-screen camera anti-aliasing.
-main_camera_fxaa = true
+main_camera_fxaa = false
 # Enables Apple's MetalFX temporal scaler for color 3D cameras on macOS.
 metalfx_temporal = true
 # Enables MetalFX frame interpolation after temporal upscaling.
@@ -30,6 +30,13 @@ metalfx_temporal = true
 metalfx_frame_generation = false
 # Output/render resolution ratio used by MetalFX temporal upscaling. Clamped to 1.0..=3.0.
 metalfx_scale = 2.0
+# Off-screen capture camera quality (the image YOLO/PnP actually consumes).
+# Measured on AGX Orin: FXAA raises YOLO non-empty detection frames from 74.9%
+# to 83.0% and mean confidence 0.769 -> 0.788 while image FPS stays ~155.
+# 4x MSAA alone was less accurate for YOLO and FXAA+MSAA added no benefit.
+capture_fxaa = true
+capture_msaa = false
+capture_msaa_samples = 4
 illuminance = 500.0
 [capture.color]
 # RGB capture resolution for existing camera pipeline.
@@ -96,9 +103,13 @@ lifetime = 5.0                  # seconds - projectile lifetime
 speed = 25.0                    # m/s - initial speed
 cooldown = 0.05                  # seconds - fire cooldown
 diameter = 0.017                # meters - projectile diameter (17mm)
-mass = 0.0032                    # kg - projectile mass (17g)
+mass = 0.0032                    # kg - projectile mass (3.2g, real 17mm)
 friction = 1.1                  # friction coefficient
 linear_damping = 0.0            # linear damping (set to 0 for physics-based drag below)
+launch_delay_mean_s = 0.075     # seconds - trigger-to-muzzle mean delay (real robot ~75ms)
+launch_delay_std_s = 0.005      # seconds - trigger-to-muzzle delay std dev (real robot ~5ms)
+launch_delay_min_s = 0.060      # seconds - lower clamp (~mean - 3*sigma)
+launch_delay_max_s = 0.090      # seconds - upper clamp (~mean + 3*sigma)
 uav_vel = 5.0
 uav_size = 0.5
 [projectile.aerodynamics]

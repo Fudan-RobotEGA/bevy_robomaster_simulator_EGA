@@ -91,6 +91,44 @@ impl Domain {
             domain.accel_tau_s = rng.random_range(0.015..0.035);
             domain.brake_tau_s = rng.random_range(0.015..0.035);
             domain.stage9_speed_band = Some(tier);
+        } else if (735000..736000).contains(&seed) {
+            // Stage 14c large-amplitude variable-speed spin (amplitude 4.0..8.5 rad/s,
+            // peak up to 21 rad/s) to cover wide-swing harmonic / reversing regimes like 13 +/- 7 rad/s.
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            let amp = rng.random_range(4.0_f32..8.5_f32);
+            let base = rng.random_range((amp + 1.5).max(6.0)..(21.0 - amp).max(amp + 2.0));
+            domain.base_rad_s = sign * base;
+            domain.amplitude_rad_s = amp;
+            domain.frequency_hz = rng.random_range(0.35..1.25);
+            domain.accel_tau_s = rng.random_range(0.015..0.035);
+            domain.brake_tau_s = rng.random_range(0.015..0.035);
+            domain.stage9_speed_band = Some(2);
+        } else if (736000..737000).contains(&seed) {
+            // Stage 18 high-amplitude wide-period variable-speed spin:
+            // uniform period T in [1.3, 2.8] s (f in [0.357, 0.769] Hz), amp 4.0..8.5, peak <= 21 rad/s.
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            let amp = rng.random_range(4.0_f32..8.5_f32);
+            let base = rng.random_range((amp + 1.5).max(6.0)..(21.0 - amp).max(amp + 2.0));
+            let period_s = rng.random_range(1.3_f32..2.8_f32);
+            domain.base_rad_s = sign * base;
+            domain.amplitude_rad_s = amp;
+            domain.frequency_hz = 1.0 / period_s;
+            domain.accel_tau_s = rng.random_range(0.015..0.035);
+            domain.brake_tau_s = rng.random_range(0.015..0.035);
+            domain.stage9_speed_band = Some(2);
+        } else if (836000..837000).contains(&seed) {
+            // Stage 18 mid-speed / patrol+harmonic wide-period variable-speed spin:
+            // uniform period T in [1.3, 2.8] s, amp 2.0..4.5, base 3.0..7.5 rad/s.
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            let amp = rng.random_range(2.0_f32..4.5_f32);
+            let base = rng.random_range(3.0_f32..7.5_f32);
+            let period_s = rng.random_range(1.3_f32..2.8_f32);
+            domain.base_rad_s = sign * base;
+            domain.amplitude_rad_s = amp;
+            domain.frequency_hz = 1.0 / period_s;
+            domain.accel_tau_s = rng.random_range(0.06..0.20);
+            domain.brake_tau_s = rng.random_range(0.06..0.20);
+            domain.stage9_speed_band = Some(1);
         }
         domain
     }
