@@ -479,6 +479,7 @@ fn drive(
 
 fn domain_observer(
     run: Res<BaselineRun>,
+    bench: Option<Res<crate::testing::benchmark::BenchmarkState>>,
     target: Query<(&Position, &LinearVelocity), (With<PatrolRobot>, Without<Controlled>)>,
     observer: Query<(&Position, &Transform, &mut LinearVelocity), (With<Controlled>, With<Infantry>, Without<InfantryGimbal>)>,
     gimbal: Query<&mut Transform, (With<Controlled>, With<InfantryGimbal>, Without<InfantryLaunchOffset>)>,
@@ -498,6 +499,9 @@ fn domain_observer(
     } else {
         domain.observer_velocity(t)
     };
+    if bench.is_some_and(|b| b.auto_fire && b.running) {
+        return;
+    }
     let interest = target.0 + Vec3::new(0.12 * (1.1 * t + domain.phase_rad).sin(), 0.17, 0.);
     let sight = Transform::from_translation(origin.0).looking_at(interest, Vec3::Y).rotation;
     let optical_mount = mount.rotation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);

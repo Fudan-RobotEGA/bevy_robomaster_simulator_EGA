@@ -370,6 +370,27 @@ fn main() {
                     .chain()
                     .in_set(GameplaySystems::Input)
                     .run_if(crate::testing::baseline_inactive),
+                // Allow real closed-loop aiming & projectile firing during
+                // `--baseline --auto-benchmark-fire` captures once benchmark warmup ends,
+                // so training traces experience genuine 20-35% projectile occlusion and
+                // authentic EKF phase lag paired with exact baseline ground truth.
+                (
+                    clear_controller_input,
+                    crate::testing::benchmark::apply_auto_benchmark_input,
+                    update_auto_aim_subscription,
+                    gimbal_pid_controls.run_if(|enabled: Res<SubscribeAutoAim>| {
+                        enabled.load(std::sync::atomic::Ordering::Acquire)
+                    }),
+                )
+                    .chain()
+                    .in_set(GameplaySystems::Input)
+                    .run_if(
+                        |mode: Option<Res<crate::testing::BaselineMode>>,
+                         bench: Option<Res<crate::testing::benchmark::BenchmarkState>>| {
+                            mode.is_some()
+                                && bench.is_some_and(|b| b.auto_fire && b.running)
+                        },
+                    ),
                 // GameLogic phase
                 (change_appearance, update_help_text).in_set(GameplaySystems::GameLogic),
                 // Camera phase
