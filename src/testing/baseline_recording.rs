@@ -336,7 +336,16 @@ fn initialize(
         }
     }
     let [Some(a), Some(b), Some(c), Some(d)] = plates else { return };
-    if run.profile == Profile::LinearMulti {
+    if let Some(domain) = run.domain.as_ref() {
+        if let Some(span) = domain.patrol_span_m {
+            let center = Vec2::new(observer_position.0.x, observer_position.0.z - domain.distance_m);
+            let (sin, cos) = domain.patrol_heading_rad.unwrap_or(0.0).sin_cos();
+            let accel = domain.patrol_accel_m_s2.unwrap_or(36.0);
+            run.cruise_lane = Some(CruiseLane::custom(center, Vec2::new(cos, sin), 0.5 * span, accel));
+            run.linear_sign = if (run.seed & 1) == 0 { 1.0 } else { -1.0 };
+        }
+    }
+    if run.cruise_lane.is_none() && run.profile == Profile::LinearMulti {
         let seed = run.seed;
         if let Some(domain) = run.domain.as_mut() {
             let jitter = ((seed % 13) as f32 / 12. - 0.5) * 0.04;
@@ -377,8 +386,22 @@ fn initialize(
                 commands.entity(body).insert((RigidBody::Kinematic, LinearVelocity::ZERO));
             }
             if let Some(domain) = run.domain {
-                let position = Vec3::new(observer_position.0.x, target_position.0.y,
+                let mut position = Vec3::new(observer_position.0.x, target_position.0.y,
                     observer_position.0.z - domain.distance_m);
+                if domain.patrol_span_m.is_some() {
+                    if let Some(lane) = run.cruise_lane {
+                        // Start inside initial camera FOV (~+/-22 deg) so tracking locks from Frame 0.
+                        let max_fov_off = (0.38 * domain.distance_m).min(0.65 * lane.half_length());
+                        let signed_off = if lane.half_length() >= 6.0 {
+                            -max_fov_off * run.linear_sign
+                        } else {
+                            ((domain.phase_rad / std::f32::consts::TAU) - 0.5) * 2.0 * max_fov_off
+                        };
+                        let off = lane.axis() * signed_off;
+                        position.x += off.x;
+                        position.z += off.y;
+                    }
+                }
                 commands.entity(entity).insert(Position(position));
             }
             run.geometry = Some(geometry);
@@ -435,7 +458,8 @@ fn drive(
         Vec2::new(requested.x, requested.z)
     };
     let v = if let Some(lane) = run.cruise_lane {
-        lane.velocity(Vec2::new(position.0.x, position.0.z), v, requested.length(), &mut run.linear_sign, dt)
+        let cruise_speed = run.domain.and_then(|d| d.patrol_speed_m_s).unwrap_or_else(|| requested.length());
+        lane.velocity(Vec2::new(position.0.x, position.0.z), v, cruise_speed, &mut run.linear_sign, dt)
     } else if let Some(domain) = run.domain {
         if domain.stage9_speed_band.is_some() && run.profile == Profile::StartStopReversal {
             baseline_motion::scripted_strafe_velocity(p, v, desired, dt, 30.)

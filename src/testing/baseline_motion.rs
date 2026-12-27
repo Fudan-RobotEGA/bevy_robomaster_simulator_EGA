@@ -260,6 +260,7 @@ pub(crate) struct CruiseLane {
     center: Vec2,
     axis: Vec2,
     half_length: f32,
+    acceleration: f32,
 }
 
 impl CruiseLane {
@@ -273,20 +274,37 @@ impl CruiseLane {
         };
         let angle = ((seed % 17) as f32 / 8. - 1.) * max_angle;
         let (sin, cos) = angle.sin_cos();
-        Self { center, axis: Vec2::new(cos, sin), half_length }
+        Self { center, axis: Vec2::new(cos, sin), half_length, acceleration: 36. }
+    }
+
+    pub(crate) fn custom(center: Vec2, axis: Vec2, half_length: f32, acceleration: f32) -> Self {
+        Self {
+            center,
+            axis: axis.normalize_or(Vec2::X),
+            half_length: half_length.max(0.5),
+            acceleration: acceleration.max(4.0),
+        }
+    }
+
+    pub(crate) fn axis(self) -> Vec2 {
+        self.axis
+    }
+
+    pub(crate) fn half_length(self) -> f32 {
+        self.half_length
     }
 
     pub(crate) fn velocity(self, position: Vec2, velocity: Vec2, speed: f32, direction: &mut f32, dt: f32) -> Vec2 {
-        const ACCELERATION: f32 = 36.;
+        let accel = self.acceleration;
         let position = (position - self.center).dot(self.axis);
         let current = velocity.dot(self.axis);
         let mut remaining = self.half_length - position * *direction;
-        if remaining < 0.006 && current.abs() <= ACCELERATION * dt {
+        if remaining < 0.006 && current.abs() <= accel * dt {
             *direction = -*direction;
             remaining = self.half_length - position * *direction;
         }
-        let step = ACCELERATION * dt;
-        let safe = (step * step + 2. * ACCELERATION * remaining.max(0.)).sqrt() - step;
+        let step = accel * dt;
+        let safe = (step * step + 2. * accel * remaining.max(0.)).sqrt() - step;
         let demand = *direction * speed.min(safe);
         self.axis * (current + (demand - current).clamp(-step, step))
     }
