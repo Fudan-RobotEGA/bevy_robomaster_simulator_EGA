@@ -21,6 +21,8 @@ pub(crate) enum Wave {
     PauseReverse,
     Constant,
     FastReverse,
+    HarmonicReverse,
+    Wobble,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -130,6 +132,15 @@ impl Domain {
             domain.brake_tau_s = rng.random_range(0.06..0.20);
             domain.stage9_speed_band = Some(1);
         }
+        if matches!(wave, Some(Wave::Wobble)) {
+            // Bounded non-spinning chassis oscillation (+/-20..45 deg, T in [1.4, 2.6] s),
+            // zero mean angular velocity, peak |w| in ~[0.85, 3.5] rad/s.
+            let wobble_angle_rad = rng.random_range(0.35_f32..0.78_f32);
+            let period_s = rng.random_range(1.4_f32..2.6_f32);
+            domain.base_rad_s = 0.0;
+            domain.frequency_hz = 1.0 / period_s;
+            domain.amplitude_rad_s = wobble_angle_rad * TAU * domain.frequency_hz;
+        }
         domain
     }
 
@@ -168,6 +179,22 @@ impl Domain {
                 let direction = if half % 2. == 0. { 1. } else { -1. };
                 return Some(direction * self.base_rad_s * ((sub - 0.2) * 4.).clamp(0., 1.)
                             * ((1. - sub) * 5.).clamp(0., 1.));
+            }
+            Wave::HarmonicReverse => {
+                // Domain-randomized harmonic-modulated periodic sign reversal:
+                // reversal interval in [1.8, 3.6] s, independent of harmonic period & phase.
+                let u_int = ((self.modulation_seed >> 8) & 0xFFFF) as f32 / 65535.0;
+                let u_ph = ((self.modulation_seed >> 24) & 0xFFFF) as f32 / 65535.0;
+                let rev_interval_s = 1.8 + 1.8 * u_int;
+                let cycle_rev = 2.0 * rev_interval_s;
+                let t_mod = (t + u_ph * cycle_rev).rem_euclid(cycle_rev);
+                let flip = if t_mod < rev_interval_s { 1.0 } else { -1.0 };
+                let sign = if self.base_rad_s < 0. { -1. } else { 1. };
+                let speed = (self.base_rad_s.abs() + self.amplitude_rad_s * (TAU * cycle).sin()).max(0.0);
+                return Some(sign * flip * speed);
+            }
+            Wave::Wobble => {
+                return Some(self.amplitude_rad_s * (TAU * cycle).cos());
             }
         };
         Some(self.base_rad_s + self.amplitude_rad_s * envelope)
@@ -227,6 +254,15 @@ impl Domain {
             if self.wave == Some(Wave::FastReverse) {
                 return (1..(seconds * self.frequency_hz * 2. + 3.) as usize)
                     .map(|i| (i as f32 * 0.5 - self.phase_rad / TAU) / self.frequency_hz)
+                    .filter(|t| *t > 0. && *t < seconds).collect();
+            }
+            if self.wave == Some(Wave::HarmonicReverse) {
+                let u_int = ((self.modulation_seed >> 8) & 0xFFFF) as f32 / 65535.0;
+                let u_ph = ((self.modulation_seed >> 24) & 0xFFFF) as f32 / 65535.0;
+                let rev_interval_s = 1.8 + 1.8 * u_int;
+                let phase_offset_s = u_ph * 2.0 * rev_interval_s;
+                return (0..((seconds / rev_interval_s) as usize + 4))
+                    .map(|i| i as f32 * rev_interval_s - phase_offset_s)
                     .filter(|t| *t > 0. && *t < seconds).collect();
             }
         }
@@ -339,6 +375,40 @@ mod tests {
             let samples: Vec<_> = (0..200).map(|i| domain.rate(i as f32 / 100.).unwrap()).collect();
             assert!(samples.iter().any(|w| w.abs() < 0.01));
             assert!(samples.iter().any(|w| *w < -1.) && samples.iter().any(|w| *w > 1.));
+        }
+    }
+
+    #[test]
+    fn harmonic_reverse_and_wobble_are_bounded_and_deterministic() {
+        for seed in 836700..836716 {
+            let hr = Domain::new(seed, DistanceBand::Mid, false, Some(Wave::HarmonicReverse));
+            let hr2 = Domain::new(seed, DistanceBand::Mid, false, Some(Wave::HarmonicReverse));
+            assert_eq!(hr.rate(1.23), hr2.rate(1.23));
+            let samples: Vec<f32> = (0..1200).map(|i| hr.rate(i as f32 * 0.01).unwrap()).collect();
+            let max_allowed = hr.base_rad_s.abs() + hr.amplitude_rad_s + 1e-4;
+            assert!(samples.iter().all(|w| w.abs() <= max_allowed));
+            assert!(samples.iter().any(|w| *w > 2.0) && samples.iter().any(|w| *w < -2.0));
+            // Must exhibit harmonic modulation (not a flat constant square wave)
+            let pos: Vec<f32> = samples.iter().copied().filter(|w| *w > 0.5).collect();
+            let p_min = pos.iter().copied().fold(f32::INFINITY, f32::min);
+            let p_max = pos.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(p_max - p_min > 1.5, "seed={seed} lacks harmonic modulation: {p_min}..{p_max}");
+        }
+        for seed in 836800..836816 {
+            let wb = Domain::new(seed, DistanceBand::Mid, false, Some(Wave::Wobble));
+            assert_eq!(wb.base_rad_s, 0.0);
+            let dt = 0.005_f32;
+            let period = 1.0 / wb.frequency_hz;
+            let steps = (period / dt).round() as usize;
+            let mut integral = 0.0_f32;
+            let mut max_w = 0.0_f32;
+            for i in 0..steps {
+                let w = wb.rate(i as f32 * dt).unwrap();
+                integral += w * dt;
+                max_w = max_w.max(w.abs());
+            }
+            assert!(max_w >= 0.8 && max_w <= 3.6, "seed={seed} max_w={max_w}");
+            assert!(integral.abs() < 0.05, "seed={seed} net drift over 1 period={integral}");
         }
     }
 }
