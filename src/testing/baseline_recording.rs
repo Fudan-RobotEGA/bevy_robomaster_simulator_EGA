@@ -526,8 +526,9 @@ fn domain_observer(
     if bench.is_some_and(|b| b.auto_fire && b.running) {
         return;
     }
-    let interest = target.0 + Vec3::new(0.12 * (1.1 * t + domain.phase_rad).sin(), 0.17, 0.);
-    let sight = Transform::from_translation(origin.0).looking_at(interest, Vec3::Y).rotation;
+    let eye = origin.0 + Vec3::Y * 0.17;
+    let interest = target.0 + Vec3::new(0.12 * (1.1 * t + domain.phase_rad).sin(), -0.05, 0.);
+    let sight = Transform::from_translation(eye).looking_at(interest, Vec3::Y).rotation;
     let optical_mount = mount.rotation * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
     let desired = root.rotation.inverse() * sight * optical_mount.inverse();
     let fraction = (2.0 * dt / gimbal.rotation.angle_between(desired).max(1e-6)).min(1.0);

@@ -130,6 +130,73 @@ impl Domain {
             domain.accel_tau_s = rng.random_range(0.015..0.035);
             domain.brake_tau_s = rng.random_range(0.015..0.035);
             domain.stage9_speed_band = Some(2);
+        } else if (738000..738500).contains(&seed) {
+            // Stage 25 high-frequency high-amplitude variable-speed spin:
+            // T in [0.92, 1.38] s (f in [0.725, 1.087] Hz), amp 4.0..8.5, peak <= 21 rad/s.
+            // Keeps T=0.85s (1.18 Hz) and T=3.2/4.0s strictly OOD.
+            if (seed % 4) == 0 {
+                domain.distance_m = rng.random_range(0.95_f32..1.85_f32);
+            }
+            let sign = if (seed & 1) == 0 { 1. } else { -1. };
+            let amp = rng.random_range(4.0_f32..8.5_f32);
+            let base = rng.random_range((amp + 1.5).max(6.0)..(21.0 - amp).max(amp + 2.0));
+            let period_s = rng.random_range(0.92_f32..1.38_f32);
+            domain.base_rad_s = sign * base;
+            domain.amplitude_rad_s = amp;
+            domain.frequency_hz = 1.0 / period_s;
+            domain.accel_tau_s = rng.random_range(0.015..0.035);
+            domain.brake_tau_s = rng.random_range(0.015..0.035);
+            domain.stage9_speed_band = Some(2);
+        } else if (739000..739500).contains(&seed) {
+            // Stage 25 post-R3(d) ultra-close (0.92..1.85 m) and mid-near (1.85..3.60 m)
+            // full-modal capture covering hi-amp/mid-amp harmonic, reversal, patrol+harmonic,
+            // and constant-spin guards.
+            let is_ultra_close = seed < 739300;
+            domain.distance_m = if is_ultra_close {
+                rng.random_range(0.92_f32..1.85_f32)
+            } else {
+                rng.random_range(1.85_f32..3.60_f32)
+            };
+            let sign = if (seed & 1) == 0 { 1. } else { -1. };
+            if matches!(wave, Some(Wave::Constant)) {
+                domain.base_rad_s = sign * rng.random_range(3.0_f32..20.5_f32);
+                domain.amplitude_rad_s = 0.0;
+                domain.stage9_speed_band = Some(2);
+            } else if (seed % 10) < 5 {
+                let amp = rng.random_range(4.0_f32..8.5_f32);
+                let base = rng.random_range((amp + 1.5).max(6.0)..(21.0 - amp).max(amp + 2.0));
+                let period_s = rng.random_range(0.95_f32..2.80_f32);
+                domain.base_rad_s = sign * base;
+                domain.amplitude_rad_s = amp;
+                domain.frequency_hz = 1.0 / period_s;
+                domain.stage9_speed_band = Some(2);
+            } else {
+                let amp = rng.random_range(1.8_f32..4.8_f32);
+                let base = rng.random_range((amp + 1.0).max(3.0)..8.5_f32);
+                let period_s = rng.random_range(1.05_f32..2.80_f32);
+                domain.base_rad_s = sign * base;
+                domain.amplitude_rad_s = amp;
+                domain.frequency_hz = 1.0 / period_s;
+                domain.stage9_speed_band = Some(1);
+                if (seed % 10) >= 7 {
+                    let max_span = (domain.distance_m * 1.45).clamp(1.8, 4.2);
+                    let span = rng.random_range(1.6_f32..max_span);
+                    let speed = rng.random_range(1.0_f32..1.75_f32);
+                    let heading = if is_ultra_close {
+                        0.0
+                    } else {
+                        let max_sin = ((domain.distance_m - 1.40) / (0.5 * span)).clamp(0.0, 0.25);
+                        let mh = max_sin.asin().min(0.25);
+                        rng.random_range(-mh..=mh)
+                    };
+                    domain.patrol_span_m = Some(span);
+                    domain.patrol_speed_m_s = Some(speed);
+                    domain.patrol_heading_rad = Some(heading);
+                    domain.patrol_accel_m_s2 = Some(rng.random_range(24.0_f32..55.0_f32));
+                }
+            }
+            domain.accel_tau_s = rng.random_range(0.015..0.04);
+            domain.brake_tau_s = rng.random_range(0.015..0.04);
         } else if (836900..836950).contains(&seed) {
             // Stage 24 low-to-mid direct-rate variable-speed spin:
             // base 2.5..7.0 rad/s, amp 1.5..4.5 rad/s, T in [1.25, 2.8] s (keeps T=1.15/3.2 strictly OOD).
