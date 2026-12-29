@@ -200,6 +200,55 @@ impl Domain {
             }
             domain.accel_tau_s = rng.random_range(0.015..0.04);
             domain.brake_tau_s = rng.random_range(0.015..0.04);
+        } else if (740000..740100).contains(&seed) {
+            // Stage 29 (EGADLT26) ultra-fast full-spectrum variable-speed spin:
+            // T in [0.48, 0.95] s (f in [1.053, 2.083] Hz), amp 3.0..7.5, peak <= 21 rad/s,
+            // covering 1m / 2-3m / 5m while holding out T = 0.45 s for strict extrapolation.
+            if (seed % 5) == 0 {
+                domain.distance_m = rng.random_range(0.95_f32..1.85_f32);
+            } else if (seed % 5) == 1 {
+                domain.distance_m = rng.random_range(1.85_f32..3.50_f32);
+            }
+            let sign = if (seed & 1) == 0 { 1. } else { -1. };
+            let amp = rng.random_range(3.0_f32..7.5_f32);
+            let base = rng.random_range((amp + 1.5).max(6.0)..(21.0 - amp).max(amp + 2.0));
+            let period_s = rng.random_range(0.48_f32..0.95_f32);
+            domain.base_rad_s = sign * base;
+            domain.amplitude_rad_s = amp;
+            domain.frequency_hz = 1.0 / period_s;
+            domain.accel_tau_s = rng.random_range(0.010..0.025);
+            domain.brake_tau_s = rng.random_range(0.010..0.025);
+            domain.stage9_speed_band = Some(2);
+        } else if (740100..740200).contains(&seed) {
+            // Stage 29 (EGADLT26) ultra-slow full-spectrum variable-speed spin:
+            // T in [2.70, 5.30] s (f in [0.189, 0.370] Hz), amp 2.5..7.5, peak <= 21 rad/s,
+            // static & patrol+harmonic, holding out T = 5.50 s for strict extrapolation.
+            if (seed % 5) == 0 {
+                domain.distance_m = rng.random_range(0.95_f32..1.85_f32);
+            } else if (seed % 5) == 1 {
+                domain.distance_m = rng.random_range(1.85_f32..3.50_f32);
+            }
+            let sign = if (seed & 1) == 0 { 1. } else { -1. };
+            let amp = rng.random_range(2.5_f32..7.5_f32);
+            let base = rng.random_range((amp + 1.2).max(4.5)..(21.0 - amp).max(amp + 2.0));
+            let period_s = rng.random_range(2.70_f32..5.30_f32);
+            domain.base_rad_s = sign * base;
+            domain.amplitude_rad_s = amp;
+            domain.frequency_hz = 1.0 / period_s;
+            if (seed % 4) == 3 && domain.distance_m >= 2.2 {
+                let max_span = (domain.distance_m * 1.40).clamp(2.2, 5.4);
+                let span = rng.random_range(2.0_f32..max_span);
+                let speed = rng.random_range(1.2_f32..2.2_f32);
+                let max_sin = ((domain.distance_m - 1.50) / (0.5 * span)).clamp(0.0, 0.25);
+                let mh = max_sin.asin().min(0.25);
+                domain.patrol_span_m = Some(span);
+                domain.patrol_speed_m_s = Some(speed);
+                domain.patrol_heading_rad = Some(rng.random_range(-mh..=mh));
+                domain.patrol_accel_m_s2 = Some(rng.random_range(24.0_f32..55.0_f32));
+            }
+            domain.accel_tau_s = rng.random_range(0.015..0.035);
+            domain.brake_tau_s = rng.random_range(0.015..0.035);
+            domain.stage9_speed_band = Some(2);
         } else if (836900..836950).contains(&seed) {
             // Stage 24 low-to-mid direct-rate variable-speed spin:
             // base 2.5..7.0 rad/s, amp 1.5..4.5 rad/s, T in [1.25, 2.8] s (keeps T=1.15/3.2 strictly OOD).
@@ -710,6 +759,29 @@ mod tests {
             assert_eq!(dom.patrol_span_m, Some(16.0));
             let speed = dom.patrol_speed_m_s.unwrap();
             assert!(16.0 / speed >= 7.9, "straight guard half-period too short");
+        }
+    }
+
+    #[test]
+    fn stage29_full_spectrum_seeds_cover_ultra_fast_and_ultra_slow_safely() {
+        for seed in 740000..740032 {
+            let dom = Domain::new(seed, DistanceBand::Far, false, Some(Wave::Harmonic));
+            let period = 1.0 / dom.frequency_hz;
+            assert!((0.479..=0.951).contains(&period), "seed={seed} fast period={period}");
+            assert!((3.0..=7.51).contains(&dom.amplitude_rad_s), "seed={seed} amp={}", dom.amplitude_rad_s);
+            assert!(dom.base_rad_s.abs() + dom.amplitude_rad_s <= 21.01, "seed={seed} peak exceeded");
+            assert!(dom.distance_m >= 0.94, "seed={seed} dist={}", dom.distance_m);
+        }
+        for seed in 740100..740132 {
+            let dom = Domain::new(seed, DistanceBand::Far, false, Some(Wave::Harmonic));
+            let period = 1.0 / dom.frequency_hz;
+            assert!((2.69..=5.31).contains(&period), "seed={seed} slow period={period}");
+            assert!((2.5..=7.51).contains(&dom.amplitude_rad_s), "seed={seed} amp={}", dom.amplitude_rad_s);
+            assert!(dom.base_rad_s.abs() + dom.amplitude_rad_s <= 21.01, "seed={seed} peak exceeded");
+            if let (Some(span), Some(heading)) = (dom.patrol_span_m, dom.patrol_heading_rad) {
+                let closest = dom.distance_m - 0.5 * span * heading.sin().abs();
+                assert!(closest >= 1.45, "seed={seed} closest={closest}");
+            }
         }
     }
 }
