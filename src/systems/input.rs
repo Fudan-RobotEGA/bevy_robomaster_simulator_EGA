@@ -92,11 +92,12 @@ pub fn vehicle_controls(
     if input.length_squared() > 0.0025 {
         patrol.stop();
     }
+    let eff_accel = patrol.effective_acceleration(dynamic.linear_acceleration);
     if let Some(request) = patrol.velocity(
-        entity, position.0, *chassis_world.right(), dynamic.max_speed, dynamic.linear_acceleration,
+        entity, position.0, *chassis_world.right(), dynamic.max_speed, eff_accel,
     ) {
         let current = forces.linear_velocity().with_y(0.0);
-        let change = (request - current).clamp_length_max(dynamic.linear_acceleration * dt);
+        let change = (request - current).clamp_length_max(eff_accel * dt);
         forces.apply_linear_impulse(change * mass);
     } else {
         dynamic.linear(&mut forces, mass, gimbal.into_inner().0, input, dt, boost);

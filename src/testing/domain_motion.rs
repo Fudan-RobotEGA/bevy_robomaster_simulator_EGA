@@ -55,6 +55,8 @@ pub(crate) struct Domain {
     pub patrol_heading_rad: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patrol_accel_m_s2: Option<f32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub patrol_random: bool,
 }
 
 impl Domain {
@@ -91,6 +93,7 @@ impl Domain {
             patrol_speed_m_s: None,
             patrol_heading_rad: None,
             patrol_accel_m_s2: None,
+            patrol_random: false,
         };
         // Reserve Stage 9 seed blocks without changing any earlier scenarios.
         if (730000..735000).contains(&seed) {
@@ -272,6 +275,131 @@ impl Domain {
             let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
             domain.base_rad_s = sign * rng.random_range(4.0_f32..14.0_f32);
             domain.amplitude_rad_s = 0.0;
+            domain.stage9_speed_band = Some(1);
+        } else if (938000..938100).contains(&seed) {
+            // Stage 28 short-span periodic juke corridor (t_half in [0.45, 1.25] s, span in [0.85, 2.35] m)
+            // composable with none/constant/harmonic/wobble rotation.
+            let span = rng.random_range(0.85_f32..2.35_f32);
+            let speed_lo = (span / 1.25).clamp(1.45, 2.3);
+            let speed_hi = (span / 0.45).clamp(speed_lo + 0.25, 2.85);
+            let speed = rng.random_range(speed_lo..speed_hi);
+            let max_sin = ((domain.distance_m - 1.50) / (0.5 * span)).clamp(0.0, 0.30);
+            let max_heading = max_sin.asin().min(0.30);
+            let heading = rng.random_range(-max_heading..=max_heading);
+            let accel = if (seed & 2) == 0 {
+                rng.random_range(45.0_f32..80.0_f32)
+            } else {
+                rng.random_range(24.0_f32..48.0_f32)
+            };
+            domain.patrol_span_m = Some(span);
+            domain.patrol_speed_m_s = Some(speed);
+            domain.patrol_heading_rad = Some(heading);
+            domain.patrol_accel_m_s2 = Some(accel);
+            domain.patrol_random = false;
+
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            if matches!(wave, Some(Wave::Constant)) {
+                domain.base_rad_s = sign * rng.random_range(4.0_f32..16.0_f32);
+                domain.amplitude_rad_s = 0.0;
+            } else {
+                let amp = rng.random_range(2.0_f32..5.5_f32);
+                let base = rng.random_range((amp + 1.0).max(3.5)..9.5_f32);
+                let period_s = rng.random_range(1.25_f32..2.6_f32);
+                domain.base_rad_s = sign * base;
+                domain.amplitude_rad_s = amp;
+                domain.frequency_hz = 1.0 / period_s;
+            }
+            domain.accel_tau_s = rng.random_range(0.015..0.04);
+            domain.brake_tau_s = rng.random_range(0.015..0.04);
+            domain.stage9_speed_band = Some(1);
+        } else if (938100..938200).contains(&seed) {
+            // Stage 28 aperiodic random narrow-corridor ADAD juke (span in [1.0, 2.6] m, speed in [1.5, 2.75] m/s)
+            let span = rng.random_range(1.00_f32..2.60_f32);
+            let speed = rng.random_range(1.50_f32..2.75_f32);
+            let max_sin = ((domain.distance_m - 1.50) / (0.5 * span)).clamp(0.0, 0.25);
+            let max_heading = max_sin.asin().min(0.25);
+            let heading = rng.random_range(-max_heading..=max_heading);
+            let accel = rng.random_range(35.0_f32..80.0_f32);
+            domain.patrol_span_m = Some(span);
+            domain.patrol_speed_m_s = Some(speed);
+            domain.patrol_heading_rad = Some(heading);
+            domain.patrol_accel_m_s2 = Some(accel);
+            domain.patrol_random = true;
+
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            if matches!(wave, Some(Wave::Constant)) {
+                domain.base_rad_s = sign * rng.random_range(4.0_f32..16.0_f32);
+                domain.amplitude_rad_s = 0.0;
+            } else {
+                let amp = rng.random_range(2.0_f32..5.0_f32);
+                let base = rng.random_range((amp + 1.0).max(3.5)..9.0_f32);
+                let period_s = rng.random_range(1.3_f32..2.6_f32);
+                domain.base_rad_s = sign * base;
+                domain.amplitude_rad_s = amp;
+                domain.frequency_hz = 1.0 / period_s;
+            }
+            domain.accel_tau_s = rng.random_range(0.015..0.04);
+            domain.brake_tau_s = rng.random_range(0.015..0.04);
+            domain.stage9_speed_band = Some(1);
+        } else if (938200..938250).contains(&seed) {
+            // Stage 28 high-speed wide periodic patrol (span in [3.6, 6.2] m, speed in [2.35, 3.25] m/s)
+            let max_span = (domain.distance_m * 1.50).clamp(3.8, 6.2);
+            let span = rng.random_range(3.6_f32..max_span);
+            let speed = rng.random_range(2.35_f32..3.25_f32);
+            let max_sin = ((domain.distance_m - 1.65) / (0.5 * span)).clamp(0.0, 0.30);
+            let max_heading = max_sin.asin().min(0.30);
+            let heading = rng.random_range(-max_heading..=max_heading);
+            let accel = rng.random_range(35.0_f32..80.0_f32);
+            domain.patrol_span_m = Some(span);
+            domain.patrol_speed_m_s = Some(speed);
+            domain.patrol_heading_rad = Some(heading);
+            domain.patrol_accel_m_s2 = Some(accel);
+            domain.patrol_random = false;
+
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            if matches!(wave, Some(Wave::Constant)) {
+                domain.base_rad_s = sign * rng.random_range(4.0_f32..16.0_f32);
+                domain.amplitude_rad_s = 0.0;
+            } else {
+                let amp = rng.random_range(2.0_f32..5.0_f32);
+                let base = rng.random_range((amp + 1.0).max(3.5)..9.0_f32);
+                let period_s = rng.random_range(1.3_f32..2.6_f32);
+                domain.base_rad_s = sign * base;
+                domain.amplitude_rad_s = amp;
+                domain.frequency_hz = 1.0 / period_s;
+            }
+            domain.accel_tau_s = rng.random_range(0.015..0.04);
+            domain.brake_tau_s = rng.random_range(0.015..0.04);
+            domain.stage9_speed_band = Some(1);
+        } else if (938250..938300).contains(&seed) {
+            // Stage 28 near/mid-range crisp short-span periodic juke (d in [2.2, 3.8] m, span in [1.1, 2.2] m)
+            domain.distance_m = rng.random_range(2.2_f32..3.8_f32);
+            let span = rng.random_range(1.10_f32..2.20_f32);
+            let speed = rng.random_range(1.75_f32..2.65_f32);
+            let max_sin = ((domain.distance_m - 1.40) / (0.5 * span)).clamp(0.0, 0.20);
+            let max_heading = max_sin.asin().min(0.20);
+            let heading = rng.random_range(-max_heading..=max_heading);
+            let accel = rng.random_range(35.0_f32..80.0_f32);
+            domain.patrol_span_m = Some(span);
+            domain.patrol_speed_m_s = Some(speed);
+            domain.patrol_heading_rad = Some(heading);
+            domain.patrol_accel_m_s2 = Some(accel);
+            domain.patrol_random = false;
+
+            let sign = if domain.base_rad_s < 0. { -1. } else { 1. };
+            if matches!(wave, Some(Wave::Constant)) {
+                domain.base_rad_s = sign * rng.random_range(4.0_f32..15.0_f32);
+                domain.amplitude_rad_s = 0.0;
+            } else {
+                let amp = rng.random_range(2.0_f32..5.5_f32);
+                let base = rng.random_range((amp + 1.0).max(3.5)..10.0_f32);
+                let period_s = rng.random_range(1.3_f32..2.4_f32);
+                domain.base_rad_s = sign * base;
+                domain.amplitude_rad_s = amp;
+                domain.frequency_hz = 1.0 / period_s;
+            }
+            domain.accel_tau_s = rng.random_range(0.015..0.04);
+            domain.brake_tau_s = rng.random_range(0.015..0.04);
             domain.stage9_speed_band = Some(1);
         }
         if matches!(wave, Some(Wave::Wobble)) {

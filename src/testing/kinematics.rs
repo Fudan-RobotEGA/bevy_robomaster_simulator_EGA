@@ -37,6 +37,10 @@ pub struct TargetKinematicsConfig {
     pub distance: f32,
     pub patrol_span: f32,
     pub patrol_speed: f32,
+    pub patrol_random: bool,
+    pub patrol_seed: u64,
+    pub patrol_min_leg: Option<f32>,
+    pub patrol_max_leg: Option<f32>,
 
     // Rotation
     pub rotation_mode: RotationMode,
@@ -59,6 +63,11 @@ pub struct TargetKinematicsConfig {
 
     // Runtime state
     pub translation_phase: f32,
+    pub random_patrol_x: f32,
+    pub random_patrol_target_x: f32,
+    pub random_patrol_dir: f32,
+    pub random_patrol_rng: u64,
+    pub random_patrol_initialized: bool,
     pub elapsed_time: f32,
     pub last_applied_distance: f32,
     pub pending_reset: bool,
@@ -79,6 +88,10 @@ impl Default for TargetKinematicsConfig {
             distance: 5.0,
             patrol_span,
             patrol_speed: 1.5,
+            patrol_random: false,
+            patrol_seed: 1,
+            patrol_min_leg: None,
+            patrol_max_leg: None,
 
             rotation_mode: RotationMode::Off,
             constant_speed: 6.0,
@@ -96,6 +109,11 @@ impl Default for TargetKinematicsConfig {
 
             // Phase = span * 0.5 corresponds to x = 0.0 center of patrol
             translation_phase: patrol_span * 0.5,
+            random_patrol_x: 0.0,
+            random_patrol_target_x: 0.0,
+            random_patrol_dir: 1.0,
+            random_patrol_rng: 0,
+            random_patrol_initialized: false,
             elapsed_time: 0.0,
             last_applied_distance: 5.0,
             pending_reset: false,
@@ -120,6 +138,79 @@ fn compute_patrol_target_x(phase: f32, span: f32) -> f32 {
         -half_span + rem
     } else {
         half_span - (rem - span)
+    }
+}
+
+fn patrol_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn patrol_next_unit(state: &mut u64) -> f32 {
+    ((patrol_splitmix64(state) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+impl TargetKinematicsConfig {
+    fn pick_random_patrol_target(&mut self, from_x: f32, dir: f32, span: f32) -> f32 {
+        let half_span = span * 0.5;
+        let wall = dir * half_span;
+        let avail = ((wall - from_x) * dir).max(0.0);
+        if avail <= 0.05 {
+            return wall;
+        }
+        let default_min = (0.35 * span).max(0.45);
+        let min_leg = self.patrol_min_leg.unwrap_or(default_min).clamp(0.15, span);
+        let max_leg = self.patrol_max_leg.unwrap_or(span).clamp(min_leg, span);
+        let hi = max_leg.min(avail);
+        let lo = min_leg.min(hi);
+        let u = patrol_next_unit(&mut self.random_patrol_rng);
+        let leg = lo + u * (hi - lo).max(0.0);
+        (from_x + dir * leg).clamp(-half_span, half_span)
+    }
+
+    pub fn reset_random_patrol(&mut self) {
+        let span = self.patrol_span.max(0.5);
+        self.random_patrol_rng = self.patrol_seed ^ 0x517C_C1B7_2722_0A95;
+        self.random_patrol_dir = if (patrol_splitmix64(&mut self.random_patrol_rng) & 1) == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        self.random_patrol_x = 0.0;
+        self.random_patrol_target_x =
+            self.pick_random_patrol_target(0.0, self.random_patrol_dir, span);
+        self.random_patrol_initialized = true;
+    }
+
+    pub fn step_random_patrol(&mut self, dt: f32) -> f32 {
+        let span = self.patrol_span.max(0.5);
+        let half_span = span * 0.5;
+        if !self.random_patrol_initialized {
+            self.reset_random_patrol();
+        }
+        let speed = self.patrol_speed.max(0.1);
+        let mut remaining_dist = speed * dt.max(0.0);
+        for _ in 0..4 {
+            let to_target = (self.random_patrol_target_x - self.random_patrol_x) * self.random_patrol_dir;
+            if remaining_dist < to_target {
+                self.random_patrol_x =
+                    (self.random_patrol_x + self.random_patrol_dir * remaining_dist)
+                        .clamp(-half_span, half_span);
+                break;
+            }
+            self.random_patrol_x = self.random_patrol_target_x.clamp(-half_span, half_span);
+            remaining_dist = (remaining_dist - to_target.max(0.0)).max(0.0);
+            self.random_patrol_dir = -self.random_patrol_dir;
+            self.random_patrol_target_x =
+                self.pick_random_patrol_target(self.random_patrol_x, self.random_patrol_dir, span);
+            if remaining_dist <= 1e-6 {
+                break;
+            }
+        }
+        self.random_patrol_x
     }
 }
 
@@ -281,6 +372,7 @@ pub fn apply_target_kinematics(
         config.pending_reposition = false;
         config.last_applied_distance = config.distance;
         config.translation_phase = span * 0.5;
+        config.reset_random_patrol();
         config.elapsed_time = 0.0;
 
         let safe_y = config.target_floor_y.take().unwrap_or(0.35);
@@ -309,6 +401,12 @@ pub fn apply_target_kinematics(
 
         let desired_x = match config.translation_mode {
             TranslationMode::Static => 0.0,
+            TranslationMode::Patrol if config.patrol_random => {
+                if !config.random_patrol_initialized {
+                    config.reset_random_patrol();
+                }
+                config.random_patrol_x
+            }
             TranslationMode::Patrol => compute_patrol_target_x(config.translation_phase, span),
         };
         let safe_y = config.target_floor_y.take().unwrap_or(0.35);
@@ -323,6 +421,7 @@ pub fn apply_target_kinematics(
     if !patrol_state.active() {
         let desired_x = match config.translation_mode {
             TranslationMode::Static => 0.0,
+            TranslationMode::Patrol if config.patrol_random => config.step_random_patrol(dt),
             TranslationMode::Patrol => {
                 let speed = config.patrol_speed.max(0.1);
                 config.translation_phase += dt * speed;
@@ -585,5 +684,45 @@ mod tests {
             forward.x < -0.3 && forward.z > 0.8,
             "wobble forward vector wrong: {forward:?}"
         );
+    }
+
+    #[test]
+    fn random_patrol_is_deterministic_aperiodic_and_stays_in_corridor() {
+        let run = |seed: u64| {
+            let mut cfg = TargetKinematicsConfig {
+                translation_mode: TranslationMode::Patrol,
+                patrol_span: 2.0,
+                patrol_speed: 2.2,
+                patrol_random: true,
+                patrol_seed: seed,
+                patrol_min_leg: Some(0.55),
+                patrol_max_leg: Some(1.8),
+                ..Default::default()
+            };
+            cfg.reset_random_patrol();
+            let mut xs = Vec::new();
+            let mut turn_times = Vec::new();
+            let mut prev_dir = cfg.random_patrol_dir;
+            for step in 0..1200 {
+                let x = cfg.step_random_patrol(0.01);
+                assert!(x.abs() <= 1.0001, "escaped corridor: {x}");
+                if cfg.random_patrol_dir != prev_dir {
+                    turn_times.push(step as f32 * 0.01);
+                    prev_dir = cfg.random_patrol_dir;
+                }
+                xs.push(x);
+            }
+            (xs, turn_times)
+        };
+        let (x1, t1) = run(77);
+        let (x2, _) = run(77);
+        let (x3, _) = run(78);
+        assert_eq!(x1, x2);
+        assert_ne!(x1, x3);
+        assert!(t1.len() >= 10, "expected >=10 juke turns in 12s, got {}", t1.len());
+        let dts: Vec<f32> = t1.windows(2).map(|w| w[1] - w[0]).collect();
+        let dt_min = dts.iter().copied().fold(f32::INFINITY, f32::min);
+        let dt_max = dts.iter().copied().fold(0.0f32, f32::max);
+        assert!(dt_max - dt_min > 0.15, "expected aperiodic intervals, got {dt_min}..{dt_max}");
     }
 }

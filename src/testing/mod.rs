@@ -53,7 +53,19 @@ impl Plugin for TestingPlugin {
         if let Some(span) = self.cli.own_patrol_span {
             own_patrol.span_m = span;
         }
-        if self.cli.own_patrol || self.cli.own_patrol_speed.is_some() || self.cli.own_patrol_span.is_some() {
+        if let Some(accel) = self.cli.own_patrol_accel {
+            own_patrol.accel_override_mps2 = Some(accel);
+        }
+        if self.cli.own_patrol_random {
+            own_patrol.random_turnaround = true;
+            own_patrol.seed = self.cli.own_patrol_seed;
+        }
+        if self.cli.own_patrol
+            || self.cli.own_patrol_speed.is_some()
+            || self.cli.own_patrol_span.is_some()
+            || self.cli.own_patrol_accel.is_some()
+            || self.cli.own_patrol_random
+        {
             own_patrol.toggle();
         }
         app.insert_resource(config)

@@ -253,14 +253,28 @@ pub fn lane_velocity(position: Vec2, commanded: Vec2, direction: &mut f32) -> Ve
     commanded * *direction
 }
 
-/// Stage 8 steady corridor. Near-range trials use a shorter chord of the
-/// viewing annulus so a fixed observer stays in the intended range bucket.
+fn lane_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn lane_next_unit(state: &mut u64) -> f32 {
+    ((lane_splitmix64(state) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+/// Stage 8 steady corridor (extended in Stage 28 with optional deterministic random ADAD turnarounds).
 #[derive(Clone, Copy)]
 pub(crate) struct CruiseLane {
     center: Vec2,
     axis: Vec2,
     half_length: f32,
     acceleration: f32,
+    random_turnaround: bool,
+    target_s: f32,
+    rng_state: u64,
 }
 
 impl CruiseLane {
@@ -274,16 +288,57 @@ impl CruiseLane {
         };
         let angle = ((seed % 17) as f32 / 8. - 1.) * max_angle;
         let (sin, cos) = angle.sin_cos();
-        Self { center, axis: Vec2::new(cos, sin), half_length, acceleration: 36. }
+        Self {
+            center,
+            axis: Vec2::new(cos, sin),
+            half_length,
+            acceleration: 36.,
+            random_turnaround: false,
+            target_s: half_length,
+            rng_state: 0,
+        }
     }
 
     pub(crate) fn custom(center: Vec2, axis: Vec2, half_length: f32, acceleration: f32) -> Self {
+        let hl = half_length.max(0.4);
         Self {
             center,
             axis: axis.normalize_or(Vec2::X),
-            half_length: half_length.max(0.5),
+            half_length: hl,
             acceleration: acceleration.max(4.0),
+            random_turnaround: false,
+            target_s: hl,
+            rng_state: 0,
         }
+    }
+
+    pub(crate) fn custom_random(
+        center: Vec2, axis: Vec2, half_length: f32, acceleration: f32, seed: u64, initial_dir: f32,
+    ) -> Self {
+        let hl = half_length.max(0.4);
+        let mut rng_state = seed ^ 0x517C_C1B7_2722_0A95;
+        let target_s = Self::pick_target(0.0, initial_dir, hl, &mut rng_state);
+        Self {
+            center,
+            axis: axis.normalize_or(Vec2::X),
+            half_length: hl,
+            acceleration: acceleration.max(4.0),
+            random_turnaround: true,
+            target_s,
+            rng_state,
+        }
+    }
+
+    fn pick_target(from_s: f32, dir: f32, half_length: f32, rng: &mut u64) -> f32 {
+        let wall = dir * half_length;
+        let avail = ((wall - from_s) * dir).max(0.0);
+        if avail <= 0.05 {
+            return wall;
+        }
+        let min_leg = (0.35 * (2.0 * half_length)).max(0.45).min(avail);
+        let u = lane_next_unit(rng);
+        let leg = min_leg + u * (avail - min_leg).max(0.0);
+        (from_s + dir * leg).clamp(-half_length, half_length)
     }
 
     pub(crate) fn axis(self) -> Vec2 {
@@ -294,14 +349,19 @@ impl CruiseLane {
         self.half_length
     }
 
-    pub(crate) fn velocity(self, position: Vec2, velocity: Vec2, speed: f32, direction: &mut f32, dt: f32) -> Vec2 {
+    pub(crate) fn velocity(&mut self, position: Vec2, velocity: Vec2, speed: f32, direction: &mut f32, dt: f32) -> Vec2 {
         let accel = self.acceleration;
-        let position = (position - self.center).dot(self.axis);
+        let pos_s = (position - self.center).dot(self.axis);
         let current = velocity.dot(self.axis);
-        let mut remaining = self.half_length - position * *direction;
-        if remaining < 0.006 && current.abs() <= accel * dt {
+        let goal_s = if self.random_turnaround { self.target_s } else { *direction * self.half_length };
+        let mut remaining = (goal_s - pos_s) * *direction;
+        if remaining < 0.008 && current.abs() <= accel * dt * 1.5 {
             *direction = -*direction;
-            remaining = self.half_length - position * *direction;
+            if self.random_turnaround {
+                self.target_s = Self::pick_target(pos_s, *direction, self.half_length, &mut self.rng_state);
+            }
+            let next_goal = if self.random_turnaround { self.target_s } else { *direction * self.half_length };
+            remaining = (next_goal - pos_s) * *direction;
         }
         let step = accel * dt;
         let safe = (step * step + 2. * accel * remaining.max(0.)).sqrt() - step;
@@ -373,7 +433,7 @@ mod tests {
         for distance in [2.1, 3.43, 5.22] {
             for seed in 0..6 {
                 let center = Vec2::new(0., -distance);
-                let lane = CruiseLane::new(center, seed, distance);
+                let mut lane = CruiseLane::new(center, seed, distance);
                 let plan = MotionPlan::new(Profile::LinearMulti, seed, STEPS as u32, dt as f64);
                 let speed = plan.commands(0, dt).0.length();
                 let (mut position, mut velocity, mut direction) = (center, Vec2::ZERO, 1.);

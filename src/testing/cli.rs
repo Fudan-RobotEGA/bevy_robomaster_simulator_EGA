@@ -159,6 +159,22 @@ pub struct SimulatorCli {
     #[arg(long = "patrol-speed", value_parser = validate_non_negative)]
     pub patrol_speed: Option<f32>,
 
+    /// 启用非周期确定性随机 ADAD 折返平移 (在 [-span/2, +span/2] 走廊内随机换向)
+    #[arg(long = "patrol-random")]
+    pub patrol_random: bool,
+
+    /// 随机 ADAD 折返平移的确定性种子 (默认 1)
+    #[arg(long = "patrol-seed", default_value_t = 1)]
+    pub patrol_seed: u64,
+
+    /// 随机 ADAD 折返最小单程步长 (m, > 0)
+    #[arg(long = "patrol-min-leg", value_parser = validate_positive)]
+    pub patrol_min_leg: Option<f32>,
+
+    /// 随机 ADAD 折返最大单程步长 (m, > 0)
+    #[arg(long = "patrol-max-leg", value_parser = validate_positive)]
+    pub patrol_max_leg: Option<f32>,
+
     /// 底盘旋转类型
     #[arg(short = 'r', long = "rotation", value_enum)]
     pub rotation: Option<CliRotation>,
@@ -227,6 +243,18 @@ pub struct SimulatorCli {
     #[arg(long = "own-patrol-span", value_parser = validate_positive)]
     pub own_patrol_span: Option<f32>,
 
+    /// 我方底盘自动往返的加速度上限覆写 (m/s^2, > 0; 不传则使用车体默认 linear_acceleration)
+    #[arg(long = "own-patrol-accel", value_parser = validate_positive)]
+    pub own_patrol_accel: Option<f32>,
+
+    /// 启用我方底盘随机 ADAD 变向 (在 own-patrol-span 走廊内确定性随机折返)
+    #[arg(long = "own-patrol-random")]
+    pub own_patrol_random: bool,
+
+    /// 我方底盘随机 ADAD 的确定性种子 (默认 1)
+    #[arg(long = "own-patrol-seed", default_value_t = 1)]
+    pub own_patrol_seed: u64,
+
     /// Fixed-observer four-plate EKF baseline in the flat arena (Talos capture).
     #[arg(long, value_enum, requires = "truth_dir")]
     pub baseline: Option<Profile>,
@@ -275,6 +303,9 @@ impl SimulatorCli {
             || self.translation.is_some()
             || self.patrol_span.is_some()
             || self.patrol_speed.is_some()
+            || self.patrol_random
+            || self.patrol_min_leg.is_some()
+            || self.patrol_max_leg.is_some()
             || self.rotation.is_some()
             || self.rot_speed.is_some()
             || self.clockwise
@@ -360,6 +391,16 @@ impl SimulatorCli {
 
         if let Some(speed) = self.patrol_speed {
             config.patrol_speed = speed;
+            if self.translation.is_none() {
+                config.translation_mode = TranslationMode::Patrol;
+            }
+        }
+
+        if self.patrol_random || self.patrol_min_leg.is_some() || self.patrol_max_leg.is_some() {
+            config.patrol_random = true;
+            config.patrol_seed = self.patrol_seed;
+            config.patrol_min_leg = self.patrol_min_leg;
+            config.patrol_max_leg = self.patrol_max_leg;
             if self.translation.is_none() {
                 config.translation_mode = TranslationMode::Patrol;
             }
@@ -586,5 +627,44 @@ mod tests {
         assert_eq!(cfg.selected_map, MapSelection::MatchArena);
         assert_eq!(cfg.distance, 8.0);
         assert_eq!(cfg.rotation_mode, RotationMode::Off);
+    }
+
+    #[test]
+    fn random_juke_and_own_patrol_accel_flags_parse_cleanly() {
+        let cli = SimulatorCli::try_parse_from([
+            "daedalus",
+            "-d",
+            "5",
+            "--patrol-span",
+            "2.0",
+            "--patrol-speed",
+            "2.2",
+            "--patrol-random",
+            "--patrol-seed",
+            "123",
+            "--patrol-min-leg",
+            "0.6",
+            "--patrol-max-leg",
+            "1.7",
+            "--own-patrol-span",
+            "1.8",
+            "--own-patrol-speed",
+            "2.2",
+            "--own-patrol-accel",
+            "15.0",
+            "--own-patrol-random",
+            "--own-patrol-seed",
+            "77",
+        ])
+        .unwrap();
+        let (cfg, _, _) = cli.build_testing_resources();
+        assert_eq!(cfg.translation_mode, TranslationMode::Patrol);
+        assert!(cfg.patrol_random);
+        assert_eq!(cfg.patrol_seed, 123);
+        assert_eq!(cfg.patrol_min_leg, Some(0.6));
+        assert_eq!(cfg.patrol_max_leg, Some(1.7));
+        assert_eq!(cli.own_patrol_accel, Some(15.0));
+        assert!(cli.own_patrol_random);
+        assert_eq!(cli.own_patrol_seed, 77);
     }
 }

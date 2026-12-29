@@ -336,13 +336,17 @@ fn initialize(
         }
     }
     let [Some(a), Some(b), Some(c), Some(d)] = plates else { return };
-    if let Some(domain) = run.domain.as_ref() {
+    if let Some(domain) = run.domain {
         if let Some(span) = domain.patrol_span_m {
             let center = Vec2::new(observer_position.0.x, observer_position.0.z - domain.distance_m);
             let (sin, cos) = domain.patrol_heading_rad.unwrap_or(0.0).sin_cos();
             let accel = domain.patrol_accel_m_s2.unwrap_or(36.0);
-            run.cruise_lane = Some(CruiseLane::custom(center, Vec2::new(cos, sin), 0.5 * span, accel));
             run.linear_sign = if (run.seed & 1) == 0 { 1.0 } else { -1.0 };
+            run.cruise_lane = Some(if domain.patrol_random {
+                CruiseLane::custom_random(center, Vec2::new(cos, sin), 0.5 * span, accel, run.seed, run.linear_sign)
+            } else {
+                CruiseLane::custom(center, Vec2::new(cos, sin), 0.5 * span, accel)
+            });
         }
     }
     if run.cruise_lane.is_none() && run.profile == Profile::LinearMulti {
@@ -457,9 +461,11 @@ fn drive(
     } else {
         Vec2::new(requested.x, requested.z)
     };
-    let v = if let Some(lane) = run.cruise_lane {
+    let v = if let Some(mut lane) = run.cruise_lane {
         let cruise_speed = run.domain.and_then(|d| d.patrol_speed_m_s).unwrap_or_else(|| requested.length());
-        lane.velocity(Vec2::new(position.0.x, position.0.z), v, cruise_speed, &mut run.linear_sign, dt)
+        let out = lane.velocity(Vec2::new(position.0.x, position.0.z), v, cruise_speed, &mut run.linear_sign, dt);
+        run.cruise_lane = Some(lane);
+        out
     } else if let Some(domain) = run.domain {
         if domain.stage9_speed_band.is_some() && run.profile == Profile::StartStopReversal {
             baseline_motion::scripted_strafe_velocity(p, v, desired, dt, 30.)
