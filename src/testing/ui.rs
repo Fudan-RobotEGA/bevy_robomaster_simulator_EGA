@@ -774,6 +774,7 @@ pub fn update_ui_visuals(
                 RotationMode::Constant => "Const",
                 RotationMode::Wobble => "Swing",
                 RotationMode::Harmonic => "Harm",
+                RotationMode::SpinStop => "SpinStop",
             };
             let base_spd = match config.rotation_mode {
                 RotationMode::Harmonic => config.harmonic_base_speed,

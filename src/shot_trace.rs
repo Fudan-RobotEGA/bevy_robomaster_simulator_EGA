@@ -168,6 +168,7 @@ impl ShotTrace {
                 .sin();
                 dir * (kinematics.harmonic_base_speed + kinematics.harmonic_amplitude * sine).max(0.0)
             }
+            RotationMode::SpinStop => kinematics.current_spin_stop_omega(),
             _ => 0.0,
         };
         self.records.insert(

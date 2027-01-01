@@ -19,7 +19,11 @@ pub enum RotationMode {
     Constant,
     Harmonic,
     Wobble,
+    SpinStop,
 }
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct SecondEnemyRobot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MapSelection {
@@ -35,12 +39,21 @@ pub struct TargetKinematicsConfig {
     // Translation
     pub translation_mode: TranslationMode,
     pub distance: f32,
+    pub static_x: f32,
+    pub jump_after_s: Option<f32>,
+    pub jump_static_x: Option<f32>,
     pub patrol_span: f32,
     pub patrol_speed: f32,
     pub patrol_random: bool,
     pub patrol_seed: u64,
     pub patrol_min_leg: Option<f32>,
     pub patrol_max_leg: Option<f32>,
+
+    // Optional second enemy robot for multi-robot target priority benchmarks
+    pub second_enemy_number: Option<u8>,
+    pub second_enemy_x: f32,
+    pub second_enemy_distance: f32,
+    pub second_enemy_rot_speed: f32,
 
     // Rotation
     pub rotation_mode: RotationMode,
@@ -60,6 +73,10 @@ pub struct TargetKinematicsConfig {
     pub wobble_max_angle_deg: f32,
     pub wobble_period: f32,
     pub wobble_auto_face_shooter: bool,
+
+    // SpinStop: spin at constant_speed for spin_stop_run_s, then hold 0 rad/s for spin_stop_hold_s
+    pub spin_stop_run_s: f32,
+    pub spin_stop_hold_s: f32,
 
     // Runtime state
     pub translation_phase: f32,
@@ -86,12 +103,20 @@ impl Default for TargetKinematicsConfig {
             selected_map: MapSelection::MatchArena,
             translation_mode: TranslationMode::Static,
             distance: 5.0,
+            static_x: 0.0,
+            jump_after_s: None,
+            jump_static_x: None,
             patrol_span,
             patrol_speed: 1.5,
             patrol_random: false,
             patrol_seed: 1,
             patrol_min_leg: None,
             patrol_max_leg: None,
+
+            second_enemy_number: None,
+            second_enemy_x: 1.2,
+            second_enemy_distance: 5.2,
+            second_enemy_rot_speed: 0.0,
 
             rotation_mode: RotationMode::Off,
             constant_speed: 6.0,
@@ -106,6 +131,9 @@ impl Default for TargetKinematicsConfig {
             wobble_max_angle_deg: 30.0,
             wobble_period: 1.2,
             wobble_auto_face_shooter: true,
+
+            spin_stop_run_s: 3.5,
+            spin_stop_hold_s: 1.8,
 
             // Phase = span * 0.5 corresponds to x = 0.0 center of patrol
             translation_phase: patrol_span * 0.5,
@@ -154,6 +182,26 @@ fn patrol_next_unit(state: &mut u64) -> f32 {
 }
 
 impl TargetKinematicsConfig {
+    pub fn current_static_x(&self) -> f32 {
+        match (self.jump_after_s, self.jump_static_x) {
+            (Some(t_jump), Some(jx)) if self.elapsed_time >= t_jump => jx,
+            _ => self.static_x,
+        }
+    }
+
+    pub fn current_spin_stop_omega(&self) -> f32 {
+        let run_s = self.spin_stop_run_s.max(0.1);
+        let hold_s = self.spin_stop_hold_s.max(0.1);
+        let cycle = run_s + hold_s;
+        let t_mod = self.elapsed_time.rem_euclid(cycle);
+        if t_mod < run_s {
+            let dir = if self.clockwise { -1.0 } else { 1.0 };
+            dir * self.constant_speed
+        } else {
+            0.0
+        }
+    }
+
     fn pick_random_patrol_target(&mut self, from_x: f32, dir: f32, span: f32) -> f32 {
         let half_span = span * 0.5;
         let wall = dir * half_span;
@@ -252,10 +300,10 @@ pub fn probe_arena_floor_heights(
         let target_z = -config.distance;
         let span = config.patrol_span.max(0.5);
         let desired_x = if config.pending_reset {
-            0.0
+            config.static_x
         } else {
             match config.translation_mode {
-                TranslationMode::Static => 0.0,
+                TranslationMode::Static => config.current_static_x(),
                 TranslationMode::Patrol => compute_patrol_target_x(config.translation_phase, span),
             }
         };
@@ -294,11 +342,13 @@ pub fn apply_target_kinematics(
     mut other_robots_query: Query<
         (
             Entity,
+            &mut Transform,
             &mut Position,
             &mut Rotation,
             &mut LinearVelocity,
             &mut AngularVelocity,
             Has<Controlled>,
+            Has<SecondEnemyRobot>,
         ),
         (
             With<Infantry>,
@@ -323,9 +373,11 @@ pub fn apply_target_kinematics(
     }
     config.elapsed_time += dt;
 
-    // 1. If map switched, ensure non-patrol robots (player/hero) stay above the new arena floor and upright
+    // 1. If map switched, ensure non-patrol robots (player/hero/second-enemy) stay above the new arena floor and upright
     let mut shooter_pos = Vec3::new(0.0, 0.25, 0.0);
-    for (entity, mut pos, mut rot, mut vel, mut ang_vel, is_controlled) in &mut other_robots_query {
+    for (entity, mut tf, mut pos, mut rot, mut vel, mut ang_vel, is_controlled, is_second_enemy) in
+        &mut other_robots_query
+    {
         if config.pending_map_clamp {
             if let Some(&(_, safe_y)) = config
                 .clamp_floor_targets
@@ -334,11 +386,40 @@ pub fn apply_target_kinematics(
             {
                 if pos.0.y < safe_y {
                     pos.0.y = safe_y;
+                    tf.translation.y = safe_y;
                     vel.0.y = 0.0;
                 }
             }
             rot.0 = Quat::IDENTITY;
             ang_vel.0 = Vec3::ZERO;
+        }
+        if is_second_enemy {
+            rot.0 = Quat::IDENTITY;
+            ang_vel.0 = Vec3::ZERO;
+            let desired_x = config.second_enemy_x;
+            let desired_z = -config.second_enemy_distance;
+            if (pos.0.x - desired_x).abs() > 0.01 || (pos.0.z - desired_z).abs() > 0.01 {
+                pos.0.x = desired_x;
+                pos.0.z = desired_z;
+                tf.translation.x = desired_x;
+                tf.translation.z = desired_z;
+            }
+            vel.0.x = 0.0;
+            vel.0.z = 0.0;
+            let w2 = config.second_enemy_rot_speed;
+            for descendant in children_query.iter_descendants(entity) {
+                if let Ok((mut chassis_tf, mut chassis_data)) = chassis_query.get_mut(descendant) {
+                    chassis_data.yaw_velocity = w2;
+                    if w2.abs() > 0.0 {
+                        chassis_data.yaw = wrap_angle(chassis_data.yaw + w2 * dt);
+                    }
+                    chassis_data.pitch = 0.0;
+                    chassis_data.roll = 0.0;
+                    chassis_tf.rotation =
+                        Quat::from_euler(EulerRot::YXZ, chassis_data.yaw, 0.0, 0.0);
+                    break;
+                }
+            }
         }
         if is_controlled {
             shooter_pos = pos.0;
@@ -376,7 +457,7 @@ pub fn apply_target_kinematics(
         config.elapsed_time = 0.0;
 
         let safe_y = config.target_floor_y.take().unwrap_or(0.35);
-        let reset_pos = Vec3::new(0.0, safe_y, target_z);
+        let reset_pos = Vec3::new(config.static_x, safe_y, target_z);
         target_pos.0 = reset_pos;
         target_tf.translation = reset_pos;
         target_tf.rotation = Quat::IDENTITY;
@@ -400,7 +481,7 @@ pub fn apply_target_kinematics(
         config.last_applied_distance = config.distance;
 
         let desired_x = match config.translation_mode {
-            TranslationMode::Static => 0.0,
+            TranslationMode::Static => config.current_static_x(),
             TranslationMode::Patrol if config.patrol_random => {
                 if !config.random_patrol_initialized {
                     config.reset_random_patrol();
@@ -420,7 +501,7 @@ pub fn apply_target_kinematics(
     // 3. Velocity-driven translation (preserves target_vel.0.y so gravity & floor contact resolve naturally)
     if !patrol_state.active() {
         let desired_x = match config.translation_mode {
-            TranslationMode::Static => 0.0,
+            TranslationMode::Static => config.current_static_x(),
             TranslationMode::Patrol if config.patrol_random => config.step_random_patrol(dt),
             TranslationMode::Patrol => {
                 let speed = config.patrol_speed.max(0.1);
@@ -433,11 +514,17 @@ pub fn apply_target_kinematics(
         let dz = target_z - target_pos.0.z;
         let max_track_speed = 8.0;
 
-        target_vel.0.x = if dx.abs() < 0.002 && config.translation_mode == TranslationMode::Static {
-            0.0
+        if config.translation_mode == TranslationMode::Static && dx.abs() > 0.25 {
+            target_pos.0.x = desired_x;
+            target_tf.translation.x = desired_x;
+            target_vel.0.x = 0.0;
         } else {
-            (dx / dt).clamp(-max_track_speed, max_track_speed)
-        };
+            target_vel.0.x = if dx.abs() < 0.002 && config.translation_mode == TranslationMode::Static {
+                0.0
+            } else {
+                (dx / dt).clamp(-max_track_speed, max_track_speed)
+            };
+        }
         target_vel.0.z = if dz.abs() < 0.002 {
             0.0
         } else {
@@ -507,6 +594,17 @@ pub fn apply_target_kinematics(
                     let delta_yaw = wrap_angle(target_yaw - chassis_data.yaw);
                     chassis_data.yaw_velocity = delta_yaw / dt;
                     chassis_data.yaw = target_yaw;
+                    chassis_data.pitch = 0.0;
+                    chassis_data.roll = 0.0;
+                    chassis_tf.rotation =
+                        Quat::from_euler(EulerRot::YXZ, chassis_data.yaw, 0.0, 0.0);
+                }
+                RotationMode::SpinStop => {
+                    let w = config.current_spin_stop_omega();
+                    chassis_data.yaw_velocity = w;
+                    if w.abs() > 0.0 {
+                        chassis_data.yaw = wrap_angle(chassis_data.yaw + w * dt);
+                    }
                     chassis_data.pitch = 0.0;
                     chassis_data.roll = 0.0;
                     chassis_tf.rotation =

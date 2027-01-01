@@ -95,6 +95,9 @@ pub enum CliRotation {
     Wobble,
     /// 三角函数变速旋转
     Harmonic,
+    /// 高速小陀螺急停切换 (旋转 spin_stop_run_s 秒后急停静止 spin_stop_hold_s 秒)
+    #[value(name = "spin-stop")]
+    SpinStop,
 }
 
 impl From<CliRotation> for RotationMode {
@@ -104,6 +107,7 @@ impl From<CliRotation> for RotationMode {
             CliRotation::Constant => RotationMode::Constant,
             CliRotation::Wobble => RotationMode::Wobble,
             CliRotation::Harmonic => RotationMode::Harmonic,
+            CliRotation::SpinStop => RotationMode::SpinStop,
         }
     }
 }
@@ -146,6 +150,26 @@ fn validate_non_negative(s: &str) -> Result<f32, String> {
     Ok(val)
 }
 
+fn validate_finite_f32(s: &str) -> Result<f32, String> {
+    let val: f32 = s
+        .parse()
+        .map_err(|_| format!("无效数值 '{s}'，请输入数字"))?;
+    if !val.is_finite() {
+        return Err(format!("数值必须为有限数，当前为 {val}"));
+    }
+    Ok(val)
+}
+
+fn validate_second_enemy_number(s: &str) -> Result<u8, String> {
+    let val: u8 = s
+        .parse()
+        .map_err(|_| format!("无效编号 '{s}'，支持 1, 2, 4"))?;
+    if !matches!(val, 1 | 2 | 4) {
+        return Err(format!("第二敌方机器人编号仅支持 1, 2, 4 (主靶为 3)，当前为 {val}"));
+    }
+    Ok(val)
+}
+
 /// RoboMaster 自瞄仿真器启动参数
 #[derive(Parser, Debug, Clone, Default)]
 #[command(
@@ -170,6 +194,34 @@ pub struct SimulatorCli {
     /// 目标与发射车初始距离 (米, > 0)
     #[arg(short = 'd', long = "distance", value_parser = validate_positive)]
     pub distance: Option<f32>,
+
+    /// 主靶 Static 模式横向 X 偏移 (米, 默认 0.0)
+    #[arg(long = "static-x", allow_hyphen_values = true, value_parser = validate_finite_f32)]
+    pub static_x: Option<f32>,
+
+    /// 主靶 Static 模式在指定秒数后阶跃跳变至 target-jump-x (用于测试实时云台姿态下的多目标抢占切换)
+    #[arg(long = "target-jump-after-s", value_parser = validate_positive)]
+    pub target_jump_after_s: Option<f32>,
+
+    /// 主靶阶跃跳变后的横向 X 位置 (米)
+    #[arg(long = "target-jump-x", allow_hyphen_values = true, value_parser = validate_finite_f32)]
+    pub target_jump_x: Option<f32>,
+
+    /// 额外生成第二台不同编号的敌方机器人 (可选 1, 2, 4; 主靶为 3号步兵)
+    #[arg(long = "second-enemy", value_parser = validate_second_enemy_number)]
+    pub second_enemy: Option<u8>,
+
+    /// 第二台敌方机器人横向 X 偏移 (米, 默认 1.2)
+    #[arg(long = "second-enemy-x", allow_hyphen_values = true, value_parser = validate_finite_f32)]
+    pub second_enemy_x: Option<f32>,
+
+    /// 第二台敌方机器人距离 (米, > 0, 默认 5.2)
+    #[arg(long = "second-enemy-distance", value_parser = validate_positive)]
+    pub second_enemy_distance: Option<f32>,
+
+    /// 第二台敌方机器人自旋角速度 (rad/s, 默认 0.0)
+    #[arg(long = "second-enemy-rot-speed", allow_hyphen_values = true, value_parser = validate_finite_f32)]
+    pub second_enemy_rot_speed: Option<f32>,
 
     /// 目标平移模式
     #[arg(short = 't', long = "translation", value_enum)]
@@ -230,6 +282,14 @@ pub struct SimulatorCli {
     /// 左右反复晃周期 (秒, > 0; 单传此项自动启用 wobble)
     #[arg(long = "wobble-period", value_parser = validate_positive)]
     pub wobble_period: Option<f32>,
+
+    /// 急停模式单周期连续旋转时长 (秒, > 0; 默认 3.5s)
+    #[arg(long = "spin-stop-run-s", value_parser = validate_positive)]
+    pub spin_stop_run_s: Option<f32>,
+
+    /// 急停模式单周期静止保持时长 (秒, > 0; 默认 1.8s)
+    #[arg(long = "spin-stop-hold-s", value_parser = validate_positive)]
+    pub spin_stop_hold_s: Option<f32>,
 
     /// 启动时默认收起右侧测试抽屉面板 (按 ~ 或 F1 可随时打开)
     #[arg(long = "hide-ui")]
@@ -354,6 +414,15 @@ impl SimulatorCli {
             || self.harmonic_reverse.is_some()
             || self.wobble_angle.is_some()
             || self.wobble_period.is_some()
+            || self.spin_stop_run_s.is_some()
+            || self.spin_stop_hold_s.is_some()
+            || self.static_x.is_some()
+            || self.target_jump_after_s.is_some()
+            || self.target_jump_x.is_some()
+            || self.second_enemy.is_some()
+            || self.second_enemy_x.is_some()
+            || self.second_enemy_distance.is_some()
+            || self.second_enemy_rot_speed.is_some()
             || self.benchmark.is_some()
     }
 
@@ -421,6 +490,21 @@ impl SimulatorCli {
         if let Some(dist) = self.distance {
             config.distance = dist;
         }
+        if let Some(sx) = self.static_x {
+            config.static_x = sx;
+        }
+        config.jump_after_s = self.target_jump_after_s;
+        config.jump_static_x = self.target_jump_x;
+        config.second_enemy_number = self.second_enemy;
+        if let Some(x2) = self.second_enemy_x {
+            config.second_enemy_x = x2;
+        }
+        if let Some(d2) = self.second_enemy_distance {
+            config.second_enemy_distance = d2;
+        }
+        if let Some(w2) = self.second_enemy_rot_speed {
+            config.second_enemy_rot_speed = w2;
+        }
 
         if let Some(span) = self.patrol_span {
             config.patrol_span = span;
@@ -481,6 +565,19 @@ impl SimulatorCli {
             config.wobble_period = period;
             if self.rotation.is_none() {
                 config.rotation_mode = RotationMode::Wobble;
+            }
+        }
+
+        if let Some(run_s) = self.spin_stop_run_s {
+            config.spin_stop_run_s = run_s;
+            if self.rotation.is_none() {
+                config.rotation_mode = RotationMode::SpinStop;
+            }
+        }
+        if let Some(hold_s) = self.spin_stop_hold_s {
+            config.spin_stop_hold_s = hold_s;
+            if self.rotation.is_none() {
+                config.rotation_mode = RotationMode::SpinStop;
             }
         }
 

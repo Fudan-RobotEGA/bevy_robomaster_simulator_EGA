@@ -20,8 +20,10 @@ use crate::components::{
 };
 use crate::robomaster::power_rune::construct::setup_power_rune;
 use crate::robomaster::prelude::{
-    HERO_ROBOT_CONFIG, INFANTRY_THREE_CONFIG, PowerRuneRoot, Team, TechCoreRoot,
+    ENGINEER_ROBOT_CONFIG, HERO_ROBOT_CONFIG, INFANTRY_FOUR_CONFIG, INFANTRY_THREE_CONFIG,
+    PowerRuneRoot, Team, TechCoreRoot,
 };
+use crate::testing::kinematics::{SecondEnemyRobot, TargetKinematicsConfig};
 use crate::robomaster::tech_core::construct::setup_tech_core;
 use crate::setup::{
     ScanOutpost, setup_collision, setup_dart_launch, setup_outposts, setup_vehicle,
@@ -281,6 +283,39 @@ impl LoadedMap {
             )
             .await?;
         w.run(setup_vehicle, slapper).await;
+
+        let second_spec = w
+            .run(
+                |_: In<()>, cfg: Option<Res<TargetKinematicsConfig>>| {
+                    cfg.and_then(|c| {
+                        c.second_enemy_number.map(|num| {
+                            (num, c.second_enemy_x, c.second_enemy_distance)
+                        })
+                    })
+                },
+                (),
+            )
+            .await;
+
+        if let Some((num, x2, d2)) = second_spec {
+            let robot_cfg = match num {
+                1 => HERO_ROBOT_CONFIG,
+                2 => ENGINEER_ROBOT_CONFIG,
+                _ => INFANTRY_FOUR_CONFIG,
+            };
+            let second = w
+                .spawn(
+                    WorldAssetRoot(self.robots.infantry.clone()),
+                    (
+                        Transform::from_xyz(x2, 1.0, -d2),
+                        Infantry::new(Team::Blue, robot_cfg),
+                        SlapperInfantry,
+                        SecondEnemyRobot,
+                    ),
+                )
+                .await?;
+            w.run(setup_vehicle, second).await;
+        }
 
         if baseline {
             return Ok(());
