@@ -38,6 +38,13 @@ capture_fxaa = true
 capture_msaa = false
 capture_msaa_samples = 4
 illuminance = 500.0
+
+[armor]
+# Armor plate generation for robots and outposts (supports hot-reload on save).
+# Options:
+# - "legacy" (aliases: "old", "2026"): 2026 dual light-bar + white sticker armor
+# - "2027"   (aliases: "new", "rm2027", "dot_matrix"): RoboMaster 2027 LED dot-matrix armor (Spec V1.1.0)
+style = "legacy"
 [capture.color]
 # RGB capture resolution for existing camera pipeline.
 width = 1440

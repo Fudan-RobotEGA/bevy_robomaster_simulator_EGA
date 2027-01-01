@@ -2,6 +2,8 @@ mod baseline_motion;
 mod domain_motion;
 #[cfg(feature = "talos")]
 pub(crate) mod baseline_recording;
+#[cfg(feature = "talos")]
+pub(crate) mod yolo_dataset_capture;
 pub mod benchmark;
 pub mod cli;
 pub mod flat_arena;
@@ -21,7 +23,14 @@ pub use flat_arena::FlatArenaPlugin;
 #[derive(Resource)]
 pub(crate) struct BaselineMode;
 
-pub(crate) fn baseline_inactive(mode: Option<Res<BaselineMode>>) -> bool {
+pub(crate) fn baseline_inactive(
+    mode: Option<Res<BaselineMode>>,
+    #[cfg(feature = "talos")] dataset_mode: Option<Res<yolo_dataset_capture::YoloDatasetCaptureMode>>,
+) -> bool {
+    #[cfg(feature = "talos")]
+    if dataset_mode.is_some() {
+        return false;
+    }
     mode.is_none()
 }
 
@@ -44,6 +53,11 @@ impl Plugin for TestingPlugin {
         if let Some(run) = baseline_recording::BaselineRun::from_cli(&self.cli) {
             app.insert_resource(BaselineMode);
             baseline_recording::install(app, run);
+        }
+        #[cfg(feature = "talos")]
+        if let Some(run) = yolo_dataset_capture::YoloDatasetCaptureRun::from_cli(&self.cli) {
+            app.insert_resource(yolo_dataset_capture::YoloDatasetCaptureMode);
+            yolo_dataset_capture::install(app, run);
         }
         let (config, ui_state, benchmark) = self.cli.build_testing_resources();
         let mut own_patrol = own_patrol::OwnPatrol::default();

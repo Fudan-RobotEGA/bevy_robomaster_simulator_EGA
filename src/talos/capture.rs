@@ -10,6 +10,7 @@ use crate::components::{Controlled, InfantryGimbal, InfantryLaunchOffset, Subscr
 use crate::systems::{ChassisObservationFrame, GameplaySystems};
 use crate::talos::plugin::{to_ros_quat, to_ros_translation};
 use crate::testing::baseline_recording::{BaselineRun, FrameSnapshot};
+use crate::testing::yolo_dataset_capture::{DatasetFrameShot, YoloDatasetCaptureRun};
 use bevy::ecs::world::DeferredWorld;
 use bevy::prelude::*;
 use bevy::render::{Extract, ExtractSchedule, RenderApp, RenderSystems};
@@ -40,6 +41,7 @@ pub struct ExtractedPoseData {
     pose: Option<CapturedPoseData>,
     pub valid: bool,
     baseline: Option<FrameSnapshot>,
+    dataset_shot: Option<DatasetFrameShot>,
 }
 
 /// Pose data captured at frame snapshot time
@@ -64,6 +66,7 @@ struct TalosSnapshotSync {
     timestamp_ns: u64,
     pose: CapturedPoseData,
     baseline: Option<FrameSnapshot>,
+    dataset_shot: Option<DatasetFrameShot>,
 }
 
 impl SnapshotSync for TalosSnapshotSync {
@@ -80,6 +83,7 @@ impl SnapshotSync for TalosSnapshotSync {
             timestamp_ns: self.timestamp_ns,
             pose: self.pose,
             baseline: self.baseline,
+            dataset_shot: self.dataset_shot,
         })
     }
 }
@@ -90,10 +94,14 @@ struct TalosSnapshot {
     timestamp_ns: u64,
     pose: CapturedPoseData,
     baseline: Option<FrameSnapshot>,
+    dataset_shot: Option<DatasetFrameShot>,
 }
 
 impl SnapshotAsync for TalosSnapshot {
     fn ready(&self) -> bool {
+        if self.dataset_shot.is_some() {
+            return true;
+        }
         self.ctx
             .lock()
             .is_ok_and(|publisher| publisher.can_publish_synchronized_image(self.frame_seq))
@@ -114,6 +122,12 @@ impl SnapshotAsync for TalosSnapshot {
             || height > IMAGE_HEIGHT
         {
             return false;
+        }
+        if let Some(shot) = self.dataset_shot.take() {
+            let mut rgb = vec![0u8; width as usize * height as usize * 3];
+            write_into(&mut rgb);
+            shot.dispatch(width, height, rgb);
+            return true;
         }
         if let Ok(mut publisher) = self.ctx.lock() {
             let published = publisher.try_publish_synchronized_image_with_writer(
@@ -177,6 +191,10 @@ impl SnapshotAsync for TalosSnapshot {
             return;
         }
 
+        if let Some(shot) = self.dataset_shot.take() {
+            shot.dispatch(frame.width, frame.height, frame.data.to_vec());
+            return;
+        }
         if let Ok(mut publisher) = self.ctx.lock() {
             let published = publisher.try_publish_synchronized_image_sized(
                 frame.width,
@@ -226,6 +244,7 @@ impl GpuCaptureHandler for TalosSnapshotCreator {
             timestamp_ns: extracted.timestamp_ns,
             pose,
             baseline: extracted.baseline.clone(),
+            dataset_shot: extracted.dataset_shot.clone(),
         }))
     }
 }
@@ -324,8 +343,10 @@ fn extract_pose_data(
     >,
     chassis_obs: Extract<Res<ChassisObservationFrame>>,
     baseline: Extract<Option<Res<BaselineRun>>>,
+    dataset_capture: Extract<Option<Res<YoloDatasetCaptureRun>>>,
 ) {
     pose_data.baseline = None;
+    pose_data.dataset_shot = None;
     pose_data.frame_seq = frame_stamp.frame_seq;
     pose_data.timestamp_ns = frame_stamp.timestamp_ns;
 
@@ -351,6 +372,13 @@ fn extract_pose_data(
     if baseline.is_some() && pose_data.baseline.is_none() {
         pose_data.valid = false;
         return;
+    }
+    if let Some(capture_run) = dataset_capture.as_ref() {
+        pose_data.dataset_shot = capture_run.take_pending_shot();
+        if pose_data.dataset_shot.is_none() {
+            pose_data.valid = false;
+            return;
+        }
     }
     pose_data.pose = Some(captured_pose_data(
         cam_transform,

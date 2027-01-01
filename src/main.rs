@@ -238,6 +238,7 @@ fn task_pool_plugin_for_cores(pinned_cores: Option<usize>) -> TaskPoolPlugin {
 fn main() {
     let pinned_cores = apply_linux_cpu_affinity();
     let cli = crate::testing::SimulatorCli::parse();
+    let cli_armor_style = cli.armor_style.map(crate::config::ArmorStyle::from);
     let shot_trace = ShotTrace::new(cli.shot_trace.as_deref(), cli.target_truth_trace.as_deref());
     if cli.baseline.is_some() {
         #[cfg(not(feature = "talos"))]
@@ -313,8 +314,15 @@ fn main() {
         .insert_resource(shot_trace)
         .add_plugins(MetalFxPlugin)
         .add_plugins(crate::scene::ScenePlugin)
-        .add_plugins(ConfigPlugin)
-        .init_resource::<CameraMode>()
+        .add_plugins(ConfigPlugin);
+    if let Some(style) = cli_armor_style {
+        app.world_mut()
+            .resource_mut::<SimulationConfig>()
+            .armor
+            .style = style;
+        info!("Armor style overridden from CLI: {:?}", style);
+    }
+    app.init_resource::<CameraMode>()
         .init_resource::<ProjectileStatistics>()
         .init_resource::<ChassisObservationFrame>()
         .init_resource::<PreviousKinematicState>()

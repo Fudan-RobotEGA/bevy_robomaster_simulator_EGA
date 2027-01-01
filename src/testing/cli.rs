@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
+use crate::config::ArmorStyle;
 use crate::testing::baseline_motion::Profile;
 use crate::testing::domain_motion::{DistanceBand, Domain, Wave};
 
@@ -29,6 +30,25 @@ pub enum TestPreset {
     /// 平坦靶场 + 5m 完全静止靶
     #[value(name = "5m-static")]
     Static5m,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliArmorStyle {
+    /// 2026 旧装甲板 (双侧灯条 + 白色贴纸)
+    #[value(name = "legacy", alias = "old", alias = "2026")]
+    Legacy,
+    /// 2027 新装甲板 (点阵 LED 屏幕，V1.1.0 规范)
+    #[value(name = "2027", alias = "new", alias = "rm2027", alias = "dot_matrix")]
+    Rm2027,
+}
+
+impl From<CliArmorStyle> for ArmorStyle {
+    fn from(value: CliArmorStyle) -> Self {
+        match value {
+            CliArmorStyle::Legacy => ArmorStyle::Legacy,
+            CliArmorStyle::Rm2027 => ArmorStyle::Rm2027,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -135,6 +155,10 @@ fn validate_non_negative(s: &str) -> Result<f32, String> {
     after_help = AFTER_HELP_EXAMPLES
 )]
 pub struct SimulatorCli {
+    /// 装甲板样式覆写 (未指定时读取 config.toml 中 [armor].style)
+    #[arg(long = "armor-style", value_enum)]
+    pub armor_style: Option<CliArmorStyle>,
+
     /// 快捷测试预设 (可与后续单参数叠加覆盖)
     #[arg(short = 'p', long = "preset", value_enum)]
     pub preset: Option<TestPreset>,
@@ -282,6 +306,22 @@ pub struct SimulatorCli {
     /// Select the domain rotation waveform, including the held-out triangle.
     #[arg(long, value_enum, requires = "baseline_domain")]
     pub(crate) baseline_wave: Option<Wave>,
+
+    /// Offline RM2027 YOLO pose dataset capture output directory (Talos capture).
+    #[arg(long = "capture-yolo-dir", value_name = "DIR")]
+    pub capture_yolo_dir: Option<PathBuf>,
+
+    /// Number of RM2027 YOLO dataset frames to capture before exiting.
+    #[arg(long = "capture-yolo-count", default_value_t = 1200)]
+    pub capture_yolo_count: usize,
+
+    /// Deterministic RNG seed for offline YOLO dataset capture.
+    #[arg(long = "capture-yolo-seed", default_value_t = 2027)]
+    pub capture_yolo_seed: u64,
+
+    /// Sample filename prefix for offline YOLO dataset capture.
+    #[arg(long = "capture-yolo-prefix", default_value = "bevy")]
+    pub capture_yolo_prefix: String,
 }
 
 impl SimulatorCli {

@@ -43,7 +43,7 @@
 
 * **能量机关完整仿真** - 大/小能量机关的激活流程与视觉状态模拟
 * **前哨站完整仿真** - 前哨站外观与装甲模块状态模拟
-* **装甲模块建模与渲染** - 大、小装甲模块全部图案双色灯条显示
+* **装甲模块建模与渲染** - 支持 2026 旧装甲板（双侧灯条 + 白色贴纸）与 2027 新装甲板（V1.1.0 规范点阵 LED 屏幕，红/蓝全图案），可通过 `config.toml` 的 `[armor].style` 直接切换并支持热重载
 
 #### 🤖 机器人模型与行为
 
@@ -187,6 +187,7 @@ start_simulator.bat -m flat -d 7 -t patrol --patrol-span 4 --patrol-speed 2 -r h
 
 | 参数 | 说明 | 可选值 / 示例 |
 |---|---|---|
+| `--armor-style <STYLE>` | 装甲板样式覆写（未指定时读取 `config.toml` 的 `[armor].style`） | `legacy`（2026 旧装甲板）/ `2027`（2027 新点阵装甲板） |
 | `-p, --preset <PRESET>` | 快捷测试预设（可被后续单参数覆盖） | `5m-spin` / `5m-patrol` / `5m-patrol-spin` / `5m-swing` / `5m-composite` / `5m-static` |
 | `-m, --map <MAP>` | 地图选择（普通启动默认 `match`；传测试参数时默认 `flat`） | `match`（比赛地图）/ `flat`（平坦标定靶场） |
 | `-d, --distance <米>` | 目标与发射车的初始距离（`> 0`） | 例如 `-d 5`、`-d 7.5` |

@@ -91,6 +91,14 @@ impl ArmorSpec {
         }
     }
 
+    /// Maps legacy large armor specs to the unified RM2027 small armor module spec.
+    pub const fn as_small(self) -> Self {
+        match self {
+            Self::Small(label) => Self::Small(label),
+            Self::Large(LargeArmorLabel::One) => Self::Small(SmallArmorLabel::One),
+        }
+    }
+
     pub const fn sticker_slots(self) -> &'static [ArmorStickerSlot] {
         match self {
             Self::Small(_) => &SMALL_ARMOR_STICKER_SLOTS,

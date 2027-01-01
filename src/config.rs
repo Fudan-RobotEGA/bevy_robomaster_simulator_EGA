@@ -2,7 +2,7 @@ use avian3d::prelude::SubstepCount;
 use bevy::prelude::*;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::path::Path;
 
 #[derive(Resource, Deserialize, Reflect, Clone)]
@@ -17,6 +17,8 @@ pub struct SimulationConfig {
     #[serde(default)]
     pub render: RenderConfig,
     #[serde(default)]
+    pub armor: ArmorConfig,
+    #[serde(default)]
     pub capture: CapturePipelineConfig,
     #[serde(default)]
     pub livox_ros: LivoxRosConfig,
@@ -28,6 +30,53 @@ pub struct SimulationConfig {
     pub camera: CameraConfig,
     #[serde(default)]
     pub patrol: PatrolConfig,
+}
+
+#[derive(Reflect, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ArmorStyle {
+    /// 2026 dual light-bar + white number sticker armor plates from GLB assets.
+    #[default]
+    Legacy,
+    /// RoboMaster 2027 LED dot-matrix screen armor module (Spec V1.1.0).
+    Rm2027,
+}
+
+impl ArmorStyle {
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "legacy" | "old" | "2026" | "classic" => Some(Self::Legacy),
+            "2027" | "rm2027" | "new" | "dot_matrix" | "dot-matrix" => Some(Self::Rm2027),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ArmorStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse_str(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown armor.style {raw:?}; expected \"legacy\" (or \"old\"/\"2026\") or \"2027\" (or \"new\"/\"rm2027\"/\"dot_matrix\")"
+            ))
+        })
+    }
+}
+
+#[derive(Deserialize, Reflect, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ArmorConfig {
+    pub style: ArmorStyle,
+}
+
+impl Default for ArmorConfig {
+    fn default() -> Self {
+        Self {
+            style: ArmorStyle::Legacy,
+        }
+    }
 }
 
 #[derive(Deserialize, Reflect, Clone)]
@@ -412,6 +461,7 @@ impl Default for SimulationConfig {
                 debug: DebugConfig::default(),
                 preview: PreviewConfig::default(),
                 render: RenderConfig::default(),
+                armor: ArmorConfig::default(),
                 capture: CapturePipelineConfig::default(),
                 livox_ros: LivoxRosConfig::default(),
                 patrol: PatrolConfig::default(),
@@ -522,5 +572,33 @@ fn config_hot_reload(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn armor_style_parses_aliases_case_insensitively() {
+        for raw in ["legacy", "LEGACY", "old", "2026", "classic", " 2026 "] {
+            assert_eq!(ArmorStyle::parse_str(raw), Some(ArmorStyle::Legacy), "{raw}");
+        }
+        for raw in ["2027", "new", "NEW", "rm2027", "RM2027", "dot_matrix", "dot-matrix"] {
+            assert_eq!(ArmorStyle::parse_str(raw), Some(ArmorStyle::Rm2027), "{raw}");
+        }
+        assert_eq!(ArmorStyle::parse_str("invalid"), None);
+    }
+
+    #[test]
+    fn shipped_config_toml_deserializes_with_armor_section() {
+        let content = include_str!("../config.toml");
+        let parsed: SimulationConfig = toml::from_str(content).expect("config.toml should parse");
+        assert_eq!(parsed.armor.style, ArmorStyle::Legacy);
+
+        let patched = content.replace("style = \"legacy\"", "style = \"2027\"");
+        let parsed_new: SimulationConfig =
+            toml::from_str(&patched).expect("config.toml with 2027 armor should parse");
+        assert_eq!(parsed_new.armor.style, ArmorStyle::Rm2027);
     }
 }
